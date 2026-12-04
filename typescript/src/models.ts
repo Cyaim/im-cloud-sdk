@@ -1728,13 +1728,16 @@ export interface ScheduleRequest {
  *   `msg.cancelScheduled`, otherwise the reason the send failed (`"send failed"` when there is none).
  *
  * Settled entries — sent, failed and cancelled — stay listed for about 48 hours
- * (`SettledScheduleRetentionHours`) and then disappear. One that came due while the application
- * did not accept writes (suspended, read-only or being deleted — `error` starts with `2101`,
- * `2100`, `2102` or `1201`) is failed and kept until about 48 hours after the application accepts
- * writes again, since the client cannot connect before then.
+ * (`SettledScheduleRetentionHours`) and then disappear. The exception: one the server's dispatcher
+ * failed when it came due because the application did not accept writes at that moment (suspended
+ * `2101`, read-only `2100`, being deleted `2102`, switched off by an operator `1201`) is kept until
+ * about 48 hours after the application accepts writes again, since the client cannot connect before
+ * then. One the send itself refused with one of those codes, after the dispatcher had found the
+ * application accepting writes, keeps the usual 48 hours.
  * 没有状态字段：两者都没有＝还在等（或正在发）；有 messageId＝已发出；有 error＝没有发出，
- * 取消时是 "cancelled by sender"，否则是失败原因。已了结的条目约保留 48 小时；到点时应用不收写（停用、只读、删除保护期，
- * error 以 2101 / 2100 / 2102 / 1201 开头）而记为失败的，留到应用重新收写之后再约 48 小时——在那之前客户端连不上。
+ * 取消时是 "cancelled by sender"，否则是失败原因。已了结的条目约保留 48 小时。例外：到点派发时应用不收写（停用 2101、只读 2100、
+ * 删除保护期 2102、运维关掉 1201）、被服务端派发器记为失败的，留到应用重新收写之后再约 48 小时——在那之前客户端连不上；
+ * 派发器看到应用收写、发送那一刻才被这几个码拒绝的，仍是约 48 小时。
  */
 export interface ScheduledMessage {
   /** Keep it: `msg.cancelScheduled` takes it. */
