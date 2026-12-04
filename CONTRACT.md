@@ -1125,16 +1125,31 @@ the cooperation of everyone who already shipped against the old terms.
 ### 9.3 Git tags
 
 **The brief for this work said SPM and UPM "resolve from git tags, which now exist". They do not:
-`git tag` returns nothing.** Re-checked 2026-08-23: still no tags; **six commits now, not three**.
-Every tag-based distribution below is blocked until they are created — and so is
-`.github/workflows/release.yml`, which triggers on `v*` and has therefore **never run once**. The
-first tag is also the first execution of that workflow; do not expect it to be uneventful.
+`git tag` returns nothing.** Re-checked 2026-12-04: still no tags, in this repository or in the
+server's. Every tag-based distribution below is blocked until they are created.
 
-Tagging scheme, chosen so SPM is not broken by it: SPM accepts only bare semver tags, optionally
-`v`-prefixed, and ignores everything else.
+**Two repositories, two tag lines, each triggering only itself** (rewritten 2026-12-04; the owner
+decided it the same day). This section used to prescribe `v1.2.3` = SDK and `server/1.2.3` =
+server, which was written while the SDKs and the server still lived in one repository. Since
+2026-08-31 they do not (`Cyaim/im-cloud-sdk` is this repository, mounted back into the server's as
+the `SDK/` submodule), and a tag in one repository is invisible to the workflows of the other:
 
-- **`v1.2.3`** — the canonical SDK release tag. UPM and (via the mirror in §9.4) SPM resolve this.
-- **`server/1.2.3`** — server releases. Non-semver by design, so SPM ignores it.
+- **This repository (`Cyaim/im-cloud-sdk`): `v1.2.3` = an SDK release.** UPM and (via the mirror in
+  §9.4) SPM resolve this. SPM accepts only bare semver tags, optionally `v`-prefixed, and ignores
+  everything else — which is why the SDK tag is the bare one. No workflow here triggers on tags
+  today: the tag is what the git-resolving registries read; the per-registry publishes in §9.4 are
+  still manual.
+- **The server repository: `v1.2.3` = a server deployment bundle.** Its `.github/workflows/release.yml`
+  triggers on `v*`, derives the version by stripping the `v`, and refuses unless that equals both
+  `Chart.yaml` `appVersion` and `Directory.Build.props` `<VersionPrefix>`. It publishes the image
+  tarballs, the packaged chart, the console bundle and their checksums — **no SDK**. It has never
+  run; its first tag is `v1.0.0`, and that will be its first execution.
+- There is **no `server/…` tag**. A `server/1.2.3` pushed to the server repository would not start
+  its release workflow (the trigger is `v*`), and pushed here it would mean nothing.
+- The two version lines are independent: the server is at `1.0.0` while every SDK manifest here
+  declares `0.9.0`. Tagging one repository never releases the other. When a change spans both,
+  push the SDK commit first: the server pins a submodule *commit* (not a tag), and its release
+  checkout (`submodules: recursive`) fails if that commit is not on GitHub yet.
 
 ### 9.4 Per-registry prerequisites
 
