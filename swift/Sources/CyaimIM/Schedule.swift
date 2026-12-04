@@ -175,10 +175,14 @@ public struct ScheduleIdRequest: Encodable, Sendable, Hashable {
 ///   none better).
 ///
 /// Settled entries — sent, cancelled, failed — stay listed for about 48 hours
-/// (`IM:Extras:SettledScheduleRetentionHours`), then disappear.
+/// (`IM:Extras:SettledScheduleRetentionHours`), then disappear. One that came due while the
+/// application did not accept writes (suspended, read-only or being deleted — `error` starts with
+/// `2101`, `2100`, `2102` or `1201`) is failed and kept until about 48 hours after the application
+/// accepts writes again, since the client cannot connect before then.
 ///
 /// 没有状态字段：messageId 与 error 都为空是待发；messageId 有值是已发出；error 有值是已取消（恰为 "cancelled by sender"）
-/// 或发送失败（原因，缺省 "send failed"）。已了结的条目约保留 48 小时。
+/// 或发送失败（原因，缺省 "send failed"）。已了结的条目约保留 48 小时；到点时应用不收写（停用、只读、删除保护期，
+/// error 以 2101 / 2100 / 2102 / 1201 开头）而记为失败的，留到应用重新收写之后再约 48 小时——在那之前客户端连不上。
 public struct ScheduledMessage: Codable, Sendable, Hashable, Identifiable {
     /// The id to cancel it by. `Identifiable` uses it.
     public let scheduleId: String
