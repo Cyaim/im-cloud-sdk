@@ -378,9 +378,12 @@ namespace Cyaim.Im.Tests
                 harness.AnswerResume(ImFrames.ResumePage(
                     JsonValue.NewArray().Add(ImFrames.Conversation("c1", 6, Newest))));
 
+                // The range starts past the contiguous received mark (§5.2): 3 was the first seq this
+                // process received, which starts the mark exactly as an adoption at 3 would. Asking
+                // for 1 again would replay the whole history on every reconnect.
                 var repair = harness.Socket.LastBody("msg.sync");
-                Assert.That(repair, Is.Not.Null, "adopting 6 here would drop 1 through 6 without a word");
-                Assert.That(repair["fromSeq"].WireLong(), Is.EqualTo(1));
+                Assert.That(repair, Is.Not.Null, "adopting 6 here would drop 4 through 6 without a word");
+                Assert.That(repair["fromSeq"].WireLong(), Is.EqualTo(4));
                 Assert.That(repair["toSeq"].WireLong(), Is.EqualTo(6));
             }
         }

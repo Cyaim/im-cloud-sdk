@@ -667,7 +667,9 @@ namespace Cyaim.Im
         /// <remarks>
         /// Not the same as <see cref="CommittedSeqOf"/>, and not what gets reported to the server.
         /// After a reconnect this is reset back to the committed value, so anything delivered but
-        /// never committed is delivered again.
+        /// never committed is delivered again. A conversation never committed at all is reset to
+        /// what this process received without a hole instead, so a reconnect does not replay what
+        /// was already handed over (sdk/CONTRACT.md §5.2).
         /// </remarks>
         public long DeliveredSeqOf(string conversationId)
         {
@@ -1041,7 +1043,7 @@ namespace Cyaim.Im
                 var inbox = InboxFor(entry.Key);
                 inbox.Delivered = entry.Value;
                 inbox.Committed = entry.Value;
-                inbox.HighWater = entry.Value;
+                inbox.NoteEntry();
             }
         }
 
@@ -1066,11 +1068,7 @@ namespace Cyaim.Im
                 Interlocked.Exchange(ref inbox.Delivered, seq);
             }
 
-            if (seq > inbox.HighWater)
-            {
-                inbox.HighWater = seq;
-            }
-
+            inbox.NoteEntry();
             _snapshot.ConvSeqs[conversationId] = seq;
             MarkCursorsDirty();
         }
@@ -1095,10 +1093,12 @@ namespace Cyaim.Im
             var inbox = InboxFor(conversationId);
             Interlocked.Exchange(ref inbox.Delivered, maxSeq);
             Interlocked.Exchange(ref inbox.Committed, maxSeq);
-            if (maxSeq > inbox.HighWater)
-            {
-                inbox.HighWater = maxSeq;
-            }
+
+            // Everything up to the adopted position counts as received: it is the contiguous base
+            // from here. An adoption at 0 leaves a mark of 0 — "everything from 1 is owed" — which
+            // is not the same as having no mark.
+            inbox.RaiseMark(maxSeq);
+            inbox.NoteEntry();
 
             _snapshot.ConvSeqs[conversationId] = maxSeq;
             _snapshotDirty = true;
@@ -1453,7 +1453,17 @@ namespace Cyaim.Im
                         highest = message.Seq;
                     }
 
-                    if (message.Seq > Interlocked.Read(ref inbox.Delivered))
+                    // For a conversation never committed, the duplicate test is the received mark as
+                    // well as the delivered cursor. The live path can push the delivered cursor past
+                    // a hole whose own repair failed (12 handed over, 4..11 never fetched); judged
+                    // against it alone, this window would drop 4..11 as "already seen" and the range
+                    // mark below would then step over them for good. Against the mark, everything
+                    // above it is handed over — the hole once, the seqs above it a second time
+                    // (at-least-once). No mark counts as 0.
+                    // 从未提交的会话按「连续已收到」判重，而不是只看已送达：后者可能已越过一个补洞失败的洞。
+                    var fresh = message.Seq > Interlocked.Read(ref inbox.Delivered) ||
+                                (Interlocked.Read(ref inbox.Committed) <= 0 && message.Seq > inbox.ReceivedSeq);
+                    if (fresh)
                     {
                         Deliver(inbox, message);
                     }
@@ -1461,7 +1471,18 @@ namespace Cyaim.Im
 
                 if (!result.HasMore)
                 {
+                    // The server answered the whole window: seqs in it that did not come back are
+                    // hidden from this user, not missing, so the received mark may step over them.
+                    inbox.MarkRangeReceived(cursor, toSeq);
                     return;
+                }
+
+                // Only a page that returned something says how far it read. An all-hidden page
+                // does not move the received mark; at worst the next reconnect repairs that stretch
+                // once more.
+                if (highest > 0)
+                {
+                    inbox.MarkRangeReceived(cursor, highest);
                 }
 
                 // Advance past what came back. When the page was empty — every row in the window
@@ -1502,10 +1523,8 @@ namespace Cyaim.Im
                 Interlocked.Exchange(ref inbox.Delivered, toSeq);
             }
 
-            if (toSeq > inbox.HighWater)
-            {
-                inbox.HighWater = toSeq;
-            }
+            // A declined range is handed to the game as "reload", not as a hole to resume from.
+            inbox.RaiseMark(toSeq);
 
             // The SDK commits here itself, which it otherwise never does, because there is nothing
             // for the game to store: these messages were never delivered and never will be.
@@ -1536,10 +1555,9 @@ namespace Cyaim.Im
                 Interlocked.Exchange(ref inbox.Delivered, seq);
             }
 
-            if (seq > inbox.HighWater)
-            {
-                inbox.HighWater = seq;
-            }
+            // Our own send counts as received, contiguously like any other seq: if the repair above
+            // failed, the mark stays below the hole.
+            inbox.NoteReceived(seq);
         }
 
         // ---------------------------------------------------------- internals: resume
@@ -1674,10 +1692,13 @@ namespace Cyaim.Im
 
                 // Known to us. The server only reports a gap when it was told a non-zero position,
                 // so a conversation we have delivered but never committed produces no gapsFrom
-                // entry at all — computing the range from our own committed cursor covers that case
-                // as well as the one the server does report, and the two agree everywhere they
-                // overlap.
-                var from = CommittedSeqOf(view.ConversationId) + 1;
+                // entry at all — computing the range ourselves covers that case as well as the one
+                // the server does report, and the two agree everywhere they overlap. The range starts
+                // past the committed seq once there is one; for a conversation never committed, past
+                // what this process received contiguously (§5.2) — not from 1, which replays the
+                // whole history on every reconnect.
+                // 从未提交的会话从「本进程已收到的连续高水位 + 1」补起，而不是从 1。
+                var from = BaselineOf(view.ConversationId) + 1;
                 if (view.MaxSeq >= from)
                 {
                     planned[view.ConversationId] = from;
@@ -1718,6 +1739,15 @@ namespace Cyaim.Im
         /// committed has no snapshot entry, and treating it as first sight on the next reconnect
         /// would adopt the server's newest seq and drop everything the game had not stored yet.
         /// </remarks>
+        private long BaselineOf(string conversationId)
+        {
+            lock (_inboxes)
+            {
+                Inbox inbox;
+                return _inboxes.TryGetValue(conversationId, out inbox) ? inbox.BaselineSeq : 0;
+            }
+        }
+
         private bool IsFirstSight(string conversationId)
         {
             if (_snapshot.ConvSeqs.ContainsKey(conversationId))
@@ -1728,10 +1758,21 @@ namespace Cyaim.Im
             lock (_inboxes)
             {
                 Inbox inbox;
-                return !_inboxes.TryGetValue(conversationId, out inbox) || inbox.HighWater <= 0;
+                return !_inboxes.TryGetValue(conversationId, out inbox) || inbox.ReceivedSeq <= 0;
             }
         }
 
+        /// <summary>
+        /// §5.2 invariant 2: rewinds every delivered cursor before the server is asked what we are
+        /// missing — to the committed seq, or, for a conversation never committed, to what this
+        /// process received contiguously.
+        /// </summary>
+        /// <remarks>
+        /// A never-committed conversation has no committed position to go back to, and going back to
+        /// zero both replays everything this process already handed over and lets the first live
+        /// message after the reconnect skip gap detection altogether. Conversations that have
+        /// committed keep the at-least-once redelivery of everything past their committed seq.
+        /// </remarks>
         private void ResetDeliveredToCommitted()
         {
             lock (_inboxes)
@@ -1739,7 +1780,9 @@ namespace Cyaim.Im
                 foreach (var entry in _inboxes)
                 {
                     var inbox = entry.Value;
-                    Interlocked.Exchange(ref inbox.Delivered, Interlocked.Read(ref inbox.Committed));
+                    var committed = Interlocked.Read(ref inbox.Committed);
+                    var received = inbox.ReceivedSeq;
+                    Interlocked.Exchange(ref inbox.Delivered, committed <= 0 && received > 0 ? received : committed);
                 }
             }
         }
@@ -1753,11 +1796,15 @@ namespace Cyaim.Im
 
         private void Deliver(Inbox inbox, ImMessage message)
         {
-            Interlocked.Exchange(ref inbox.Delivered, message.Seq);
-            if (message.Seq > inbox.HighWater)
+            // Only ever forward: a repair of a never-committed conversation can hand over a seq
+            // below the delivered cursor (a hole the live path stepped past), and that must not
+            // pull the cursor back under messages already handed over.
+            if (message.Seq > Interlocked.Read(ref inbox.Delivered))
             {
-                inbox.HighWater = message.Seq;
+                Interlocked.Exchange(ref inbox.Delivered, message.Seq);
             }
+
+            inbox.NoteReceived(message.Seq);
 
             Emit(message);
         }
@@ -1821,18 +1868,162 @@ namespace Cyaim.Im
             /// <summary>Highest seq the game has said it stored. Mirrored into the cursor store.</summary>
             internal long Committed;
 
-            /// <summary>
-            /// Highest seq ever seen for this conversation in this process, and never reset by the
-            /// delivered-to-committed rewind. It is what tells "we have never heard of this
-            /// conversation" — where adoption is correct — apart from "we have heard of it and have
-            /// not stored it yet", where adoption would be data loss.
-            /// </summary>
-            internal long HighWater;
-
             internal readonly Queue<InboxCommand> Commands = new Queue<InboxCommand>();
 
             /// <summary>True while a command for this conversation is awaiting the network.</summary>
             internal bool Draining;
+
+            /// <summary>"No received mark yet" — kept apart from a mark of 0 on purpose.</summary>
+            private const long NoMark = -1;
+
+            private readonly object _markLock = new object();
+
+            /// <summary>
+            /// The contiguous received mark (sdk/CONTRACT.md §5.2): the highest seq such that every
+            /// seq up to it has been handed to the game by this process, or stepped over because a
+            /// <c>msg.sync</c> window the server answered in full did not return it. Memory only:
+            /// never written to the store, never reported in <c>convSeqs</c>, and — unlike
+            /// <see cref="Delivered"/> — never cleared by the reconnect rewind.
+            /// </summary>
+            /// <remarks>
+            /// It is what a conversation the game has been shown but has never committed resumes
+            /// from, and what tells "we have never heard of this conversation" — where adoption is
+            /// correct — apart from "we have heard of it and have not stored it yet", where adoption
+            /// would be data loss. It is deliberately not the highest seq seen: that one is lifted
+            /// over a hole by the first live message above it, and resuming from there loses the hole.
+            /// 本进程已收到的连续高水位：只在内存，不写存储、不进 convSeqs，也不被重连的回退清掉。
+            /// </remarks>
+            private long _received = NoMark;
+
+            /// <summary>
+            /// True once the snapshot, an adoption or a commit has given this conversation a committed
+            /// entry — an entry of 0 included. With no received mark, that entry is the mark's base.
+            /// </summary>
+            private bool _hasEntry;
+
+            /// <summary>The received mark, or 0 when this process has none.</summary>
+            internal long ReceivedSeq
+            {
+                get
+                {
+                    lock (_markLock)
+                    {
+                        return _received == NoMark ? 0 : _received;
+                    }
+                }
+            }
+
+            /// <summary>
+            /// The position a reconnect resumes this conversation from: the committed seq once the
+            /// game has committed anything, otherwise the received mark.
+            /// </summary>
+            internal long BaselineSeq
+            {
+                get
+                {
+                    var committed = Interlocked.Read(ref Committed);
+                    return committed > 0 ? committed : ReceivedSeq;
+                }
+            }
+
+            /// <summary>Records that this conversation now has a committed entry.</summary>
+            internal void NoteEntry()
+            {
+                lock (_markLock)
+                {
+                    _hasEntry = true;
+                }
+            }
+
+            /// <summary>
+            /// A seq was handed to the game (or is this device's own send). Moves the mark only
+            /// contiguously; the first seq for a conversation with no base starts it.
+            /// </summary>
+            internal void NoteReceived(long seq)
+            {
+                lock (_markLock)
+                {
+                    long mark;
+                    if (!TryGetMarkBase(out mark))
+                    {
+                        // Nothing held for this conversation: the first seq is where the mark
+                        // starts. What came before it was never shown here, as with an adoption.
+                        _received = seq;
+                        return;
+                    }
+
+                    // Contiguous only. A seq past a hole does not move the mark — taking the
+                    // maximum would step over the hole, and the next reconnect would resume from
+                    // beyond a message nobody received.
+                    if (seq == mark + 1)
+                    {
+                        _received = seq;
+                    }
+                }
+            }
+
+            /// <summary>
+            /// A <c>msg.sync</c> answer covered <c>[fromSeq, throughSeq]</c> completely. Seqs inside
+            /// it that did not come back are hidden from this user, not missing, so the mark may step
+            /// over them — but only when the range starts at or below the mark's next seq.
+            /// </summary>
+            internal void MarkRangeReceived(long fromSeq, long throughSeq)
+            {
+                if (throughSeq <= 0 || throughSeq < fromSeq)
+                {
+                    return;
+                }
+
+                lock (_markLock)
+                {
+                    long mark;
+                    if (!TryGetMarkBase(out mark))
+                    {
+                        return;
+                    }
+
+                    if (fromSeq <= mark + 1 && throughSeq > mark)
+                    {
+                        _received = throughSeq;
+                    }
+                }
+            }
+
+            /// <summary>
+            /// Lifts the mark to a position the SDK set itself — an adoption or a skip — which is the
+            /// contiguous base from there on.
+            /// </summary>
+            internal void RaiseMark(long seq)
+            {
+                lock (_markLock)
+                {
+                    var current = _received == NoMark ? 0 : _received;
+                    _received = Math.Max(Math.Max(0, seq), current);
+                }
+            }
+
+            /// <summary>
+            /// Where the mark stands: its own value, else the committed entry (an entry of 0 included
+            /// — an adoption at 0 means "everything from 1 is owed"), else nothing. Never collapses
+            /// "no record" and "a record of 0" into one default.
+            /// </summary>
+            private bool TryGetMarkBase(out long mark)
+            {
+                if (_received != NoMark)
+                {
+                    mark = _received;
+                    return true;
+                }
+
+                if (_hasEntry)
+                {
+                    mark = Interlocked.Read(ref Committed);
+                    return true;
+                }
+
+                mark = 0;
+                return false;
+            }
         }
     }
 }
