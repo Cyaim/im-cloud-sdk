@@ -456,6 +456,9 @@ public class ImClient(
         // so there is nowhere to put an asynchronous write, and this is the one path where the
         // next thing that happens is a cold start.
         writer.flushBlocking()
+        // The in-memory received marks describe what this signed-in session was shown; they are
+        // not part of the cursor store and do not outlive it (logout ends here too).
+        cursors.forgetReceived()
         inboxes.values.forEach { it.close() }
         inboxes.clear()
         scope.cancel()
@@ -708,21 +711,36 @@ public class ImClient(
             }
 
             for (message in page.messages.sortedBy { it.seq }) {
-                if (message.seq > cursors.deliveredOf(conversationId)) {
-                    cursors.markDelivered(conversationId, message.seq)
+                // For a conversation never committed the duplicate test is the contiguous received
+                // mark as well as `delivered` — see [CursorBook.takeRepaired]. Judged against
+                // `delivered` alone, a hole the live path stepped past would be dropped here as
+                // "already seen" and the window mark below would then step over it for good.
+                if (cursors.takeRepaired(conversationId, message.seq)) {
                     _messages.emit(message)
                 }
             }
 
-            if (!page.hasMore) return
+            if (!page.hasMore) {
+                // The server answered the whole window: seqs in it that did not come back are
+                // hidden from this user, not missing, so the contiguous received mark may step over
+                // them. Without this a hidden seq is re-requested on every reconnect.
+                cursors.markRangeReceived(conversationId, cursor, toSeq)
+                return
+            }
 
-            val next = (page.messages.maxOfOrNull { it.seq } ?: page.maxSeq) + 1
+            val highest = page.messages.maxOfOrNull { it.seq }
+            val next = (highest ?: page.maxSeq) + 1
             if (next <= cursor) {
                 // hasMore with nothing above where we already are. Retrying the identical window
                 // would loop; leave it for the next gap detection, which has fresh information.
                 logger.warn("repair of $conversationId made no progress at seq $cursor; giving up for now")
                 return
             }
+            // Only a page that returned something says how far it read. An all-hidden page falls
+            // back to `page.maxSeq`, the conversation's maximum — not how far this page scanned — so
+            // it may not move the received mark; at worst the next reconnect repairs that stretch
+            // once more.
+            if (highest != null && highest > 0) cursors.markRangeReceived(conversationId, cursor, highest)
             cursor = next
         }
     }
@@ -734,8 +752,9 @@ public class ImClient(
      * ever mention.
      */
     private suspend fun skipForward(conversationId: String, toSeq: Long, span: Long) {
-        cursors.markDelivered(conversationId, toSeq)
-        if (cursors.commit(conversationId, toSeq)) writer.schedule()
+        // The received mark moves with the cursors: the declined range is "reload", not a hole a
+        // later reconnect should resume from.
+        if (cursors.skipTo(conversationId, toSeq)) writer.schedule()
         logger.info("$conversationId is $span messages behind; skipping to $toSeq and asking for a reload")
         _conversationNeedsReload.emit(conversationId)
     }
@@ -757,8 +776,9 @@ public class ImClient(
         if (delivered > 0L && seq > delivered + 1L) {
             repair(conversationId, delivered + 1L, seq - 1L)
         }
-        cursors.markDelivered(conversationId, seq)
-        cursors.commit(conversationId, seq)
+        // Both cursors, and the received mark: everything up to the adopted position is the
+        // contiguous base from here. An adoption at 0 leaves a mark of 0, so seq 1 is still owed.
+        cursors.adopt(conversationId, seq)
         writer.markDirty()
         writer.flushNow()
     }
@@ -827,21 +847,48 @@ public class ImClient(
 
             val maxSeqByConversation = page.conversations.associate { it.conversationId to it.maxSeq }
             val adoptions = ArrayList<CompletableDeferred<Unit>>()
+            val repairs = LinkedHashMap<String, Long>()
+            val toAdopt = ArrayList<ConversationView>()
+
+            // One decision per conversation, read once: first sight is adopted; known but never
+            // committed gets a self-computed range. Reading `isKnown` twice could see a live message
+            // land in between and leave the conversation neither adopted nor repaired.
+            // Not while the store is frozen: then the SDK moves nothing by itself (§5.8).
+            for (conversation in page.conversations) {
+                newestUpdatedAt = maxOf(newestUpdatedAt, conversation.updatedAt)
+                if (cursors.frozen) continue
+                val conversationId = conversation.conversationId
+                if (!cursors.isKnown(conversationId)) {
+                    toAdopt += conversation
+                } else if (cursors.committedOf(conversationId) <= 0L) {
+                    // Known, but never committed. `ConnController.Sync` only reports a gap for a
+                    // `convSeqs` position above zero, so for this one no `gapsFrom` entry will ever
+                    // come: the range is ours to compute, from what this process received
+                    // contiguously (CONTRACT.md §5.6 step 3). Computed here rather than in the inbox;
+                    // that is safe because the repair judges duplicates against the received mark,
+                    // so a live message that moves the mark meanwhile only makes part of the window
+                    // a duplicate.
+                    val from = cursors.baselineOf(conversationId) + 1
+                    if (conversation.maxSeq >= from) repairs[conversationId] = from
+                }
+            }
+
+            // For everything that has committed, the server already worked out which conversations
+            // we are behind on. For the same conversation the self-computed range wins (§5.6 step 4).
+            for ((conversationId, fromSeq) in page.gapsFrom) repairs.putIfAbsent(conversationId, fromSeq)
 
             // Repairs are queued before adoptions. Against the real server the two sets are
             // disjoint — a gap is only ever reported for a conversation we put in `convSeqs`, so
             // it is by definition not first sight — but if they ever overlap, an adoption that ran
             // first would set the cursor to `maxSeq` and the backfill behind it would deliver
             // nothing at all. The inbox is FIFO, so queue order is execution order.
-            for ((conversationId, fromSeq) in page.gapsFrom) {
+            for ((conversationId, fromSeq) in repairs) {
                 val toSeq = maxSeqByConversation[conversationId] ?: continue
                 if (toSeq - fromSeq + 1 <= 0) continue
                 inboxFor(conversationId).send(InboxCommand.Repair(fromSeq, toSeq))
             }
 
-            for (conversation in page.conversations) {
-                newestUpdatedAt = maxOf(newestUpdatedAt, conversation.updatedAt)
-                if (cursors.frozen || cursors.isKnown(conversation.conversationId)) continue
+            for (conversation in toAdopt) {
                 val done = CompletableDeferred<Unit>()
                 adoptions += done
                 inboxFor(conversation.conversationId).send(InboxCommand.Adopt(conversation.maxSeq, done))
