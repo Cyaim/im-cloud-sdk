@@ -329,15 +329,25 @@ export class ImCursors {
   private readonly delivered = new Map<string, number>();
   private readonly committed = new Map<string, number>();
   /**
-   * What this process has received, per conversation, as a **contiguous** high-water mark. Memory
-   * only: never written to the store, never reported in `convSeqs`, and — unlike `delivered` — never
-   * cleared by {@link resetDeliveredToCommitted}. It is the baseline for a conversation the
-   * application has been shown but has never committed (see {@link knows}).
+   * What this process has received, per conversation, as a **contiguous** high-water mark — "the
+   * mark" of CONTRACT §5.2(2). Memory only: never written to the store, never reported in
+   * `convSeqs`, and — unlike `delivered` — never cleared by {@link resetDeliveredToBaseline}. With
+   * `committedSeq` it makes the reconnect baseline `max(committedSeq, mark)` of every conversation,
+   * and it is what a repair judges duplicates against.
    *
-   * 本进程已收到的连续高水位：只在内存、不写存储、不进 convSeqs，也不被重连的重置清掉。
-   * 它是「收到过但从未提交」的会话在重连时的基线。
+   * 本进程已收到的连续高水位（契约 §5.2(2) 的 mark）：只在内存、不写存储、不进 convSeqs，也不被重连的重置清掉。
+   * 所有会话重连的基线都是 max(committedSeq, mark)，补洞窗口也一律按它判重。
    */
   private readonly received = new Map<string, number>();
+  /**
+   * Commits the application asked for above the mark (CONTRACT §5.2(4)). Held, not clamped: the
+   * stored value stays where it was until the mark reaches the requested seq, and then the whole
+   * request lands at once. A commit carried over a hole is how a failed repair becomes permanent
+   * loss on the next cold start.
+   *
+   * 高于 mark 的提交先记下、不落盘，mark 追上之后整笔落下——提交越过洞，冷启动就从洞上方报，洞永久丢。
+   */
+  private readonly pendingCommits = new Map<string, number>();
   private conversationCursorValue = 0;
 
   private readonly flushIntervalMs: number;
@@ -416,12 +426,16 @@ export class ImCursors {
   }
 
   /**
-   * The position a reconnect resumes this conversation from: `committedSeq` once the application
-   * has committed anything, otherwise what this process received contiguously (CONTRACT §5.2).
+   * The position a reconnect resumes this conversation from, for **every** conversation:
+   * `max(committedSeq, mark)` (CONTRACT §5.2(2), rule A). Within one process, what was handed over
+   * is not handed over again merely because the socket reconnected; a cold start has no mark beyond
+   * the snapshot entry, so there it is `committedSeq` and everything uncommitted is replayed.
+   *
+   * 所有会话的重连基线都是 max(committedSeq, mark)：同一进程内交给过应用的不因重连再交一次；
+   * 冷启动没有 mark，基线就是 committedSeq。
    */
   baselineSeq(conversationId: string): number {
-    const committed = this.committedSeq(conversationId);
-    return committed > 0 ? committed : this.receivedSeq(conversationId);
+    return Math.max(this.committedSeq(conversationId), this.markOf(conversationId) ?? 0);
   }
 
   /**
@@ -434,13 +448,25 @@ export class ImCursors {
    * and silently drops everything that landed while the socket was down — measured on a rolling
    * gateway restart as 151 sent / 150 received, seq 76 missing for good.
    *
-   * Being known is only half of it: such a conversation has no `convSeqs` entry (or a zero one), and
-   * `ConnController.Sync` only reports a gap for a conversation the client claims a position above
-   * zero in — so the resume run computes that conversation's repair range itself, from
-   * {@link baselineSeq}. Without that it would be neither adopted nor repaired.
+   * A known conversation's repair range is computed by the resume run itself, from
+   * {@link baselineSeq} — `ConnController.Sync` diffs against `committedSeq`, and only for a
+   * position above zero, so its `gapsFrom` is either absent or too low.
    */
   knows(conversationId: string): boolean {
-    return this.committed.has(conversationId) || this.receivedSeq(conversationId) > 0;
+    return this.committed.has(conversationId) || this.received.has(conversationId);
+  }
+
+  /**
+   * Where the mark stands, or `undefined` when there is no record at all — "no record" and "a record
+   * of 0" are different answers (CONTRACT §5.2(2)) and must not be collapsed into one default.
+   */
+  markOf(conversationId: string): number | undefined {
+    return this.receivedBase(conversationId);
+  }
+
+  /** A commit the application asked for that is still waiting for the mark (§5.2(4)); 0 if none. */
+  pendingCommitSeq(conversationId: string): number {
+    return this.pendingCommits.get(conversationId) ?? 0;
   }
 
   /** A copy, safe to hand to the application, stamped with whose cursors these are. */
@@ -522,27 +548,23 @@ export class ImCursors {
   }
 
   /**
-   * `deliveredSeq := committedSeq`, for every conversation. Runs on every connect and reconnect,
-   * **before** `conn.sync`.
+   * `deliveredSeq := max(committedSeq, mark)`, for **every** conversation (CONTRACT §5.2(2), rule
+   * A). Runs on every connect and reconnect, **before** `conn.sync`.
    *
    * Without it the repaired messages are dropped as duplicates by the very cursor that was too far
-   * ahead: the server redelivers from the committed position, the client compares against a
-   * delivered position beyond it, and the redelivery it just asked for is thrown away.
+   * ahead: the live path can carry `deliveredSeq` past a hole whose repair failed, and the repair of
+   * that hole after the reconnect would be thrown away as "already seen".
    *
-   * A conversation the application has never committed (no snapshot entry, or a zero one) resets to
-   * {@link receivedSeq} instead: it has no committed position to go back to, and going back to zero
-   * would let the first live message after the reconnect skip gap detection altogether. Conversations
-   * that have committed keep the at-least-once redelivery of everything past `committedSeq`.
+   * The baseline is the mark and not `committedSeq` for a committed conversation too: going back to
+   * the commit would hand over again, on every reconnect, everything shown but not yet committed —
+   * an application that never commits got its whole conversation replayed each time the train went
+   * through a tunnel. Going back to the mark (never past a hole) costs nothing in safety: what lies
+   * below it was handed over, and only `commit` decides what a cold start replays.
    */
-  resetDeliveredToCommitted(): void {
+  resetDeliveredToBaseline(): void {
     this.delivered.clear();
-    for (const [conversationId, seq] of this.committed) {
-      this.delivered.set(conversationId, seq);
-    }
-    for (const [conversationId, seq] of this.received) {
-      if (this.committedSeq(conversationId) <= 0 && seq > 0) {
-        this.delivered.set(conversationId, seq);
-      }
+    for (const conversationId of new Set([...this.committed.keys(), ...this.received.keys()])) {
+      this.delivered.set(conversationId, this.baselineSeq(conversationId));
     }
   }
 
@@ -567,6 +589,11 @@ export class ImCursors {
     if (base === undefined) return;
     if (fromSeq <= base + 1 && throughSeq > base) {
       this.received.set(conversationId, throughSeq);
+      // Everything up to the new mark was handed over or is hidden from this user, so the delivered
+      // position is at least there — keeps `mark <= deliveredSeq`, and with it the commit the mark
+      // now allows within `committedSeq <= deliveredSeq` (invariants 1 and 4).
+      if (throughSeq > this.deliveredSeq(conversationId)) this.delivered.set(conversationId, throughSeq);
+      this.applyPendingCommit(conversationId);
     }
   }
 
@@ -583,15 +610,18 @@ export class ImCursors {
   private noteReceived(conversationId: string, seq: number): void {
     const base = this.receivedBase(conversationId);
     if (base === undefined) {
-      // First seq this process has for a conversation it holds no position in: that is where the
-      // mark starts. Whatever came before it was never shown here, exactly as with an adoption.
+      // First seq this process has for a conversation it holds no position in (only reachable when
+      // the store is unusable, so there was no live first-sight adoption): that is where the mark
+      // starts. Whatever came before it was never shown here, exactly as with an adoption.
       this.received.set(conversationId, seq);
+      this.applyPendingCommit(conversationId);
       return;
     }
     // Contiguous only. A seq past a hole does not move the mark — taking the maximum would step
     // over the hole, and the next reconnect would resume from beyond a message nobody received.
     if (seq > base && seq <= base + 1) {
       this.received.set(conversationId, seq);
+      this.applyPendingCommit(conversationId);
     }
   }
 
@@ -601,15 +631,40 @@ export class ImCursors {
    * Monotonic: a lower seq is ignored rather than an error, so an app that commits out of order —
    * or re-derives its cursors from its own database on startup, which is the recommended repair
    * after a load failure — cannot walk a cursor backwards.
+   *
+   * **Never past the mark** (CONTRACT §5.2(4), rule E). A commit above it is remembered and lands,
+   * whole, when the mark reaches it; until then the stored and reported value does not move at all —
+   * not even partway up to the mark. Without this: a repair fails, the messages above the hole are
+   * handed over and committed, the process dies before the hole is repaired, and the next cold start
+   * reports a position above the hole. Nothing can ask for it again.
+   *
+   * 提交不越过洞：高于 mark 的提交先记下，mark 追上之后整笔落下；在那之前存储与上报的值一点都不动。
    */
   commit(conversationId: string, seq: number): void {
     if (seq <= 0 || this.failed) return;
     if (seq <= this.committedSeq(conversationId)) return;
 
+    const mark = this.markOf(conversationId);
+    if (mark === undefined || seq > mark) {
+      if (seq > this.pendingCommitSeq(conversationId)) this.pendingCommits.set(conversationId, seq);
+      return;
+    }
+
     this.committed.set(conversationId, seq);
-    // Invariant: committedSeq <= deliveredSeq. An app that commits ahead of delivery has more than
-    // we do; believing it is correct, and keeps the next gap calculation honest.
-    this.markDelivered(conversationId, seq);
+    if (seq >= this.pendingCommitSeq(conversationId)) this.pendingCommits.delete(conversationId);
+    this.schedule();
+  }
+
+  /** The mark moved: a held commit it now covers lands (§5.2(4)). */
+  private applyPendingCommit(conversationId: string): void {
+    const pending = this.pendingCommits.get(conversationId);
+    if (pending === undefined) return;
+    const mark = this.markOf(conversationId);
+    if (mark === undefined || pending > mark) return;
+
+    this.pendingCommits.delete(conversationId);
+    if (this.failed || pending <= this.committedSeq(conversationId)) return;
+    this.committed.set(conversationId, pending);
     this.schedule();
   }
 
@@ -629,6 +684,7 @@ export class ImCursors {
     this.delivered.set(conversationId, seq);
     // Everything up to the adopted position counts as received: it is the contiguous base from here.
     this.received.set(conversationId, Math.max(seq, this.receivedSeq(conversationId)));
+    this.applyPendingCommit(conversationId);
     this.dirty = true;
     await this.flush();
   }
@@ -651,6 +707,7 @@ export class ImCursors {
       this.committed.set(conversationId, seq);
       this.schedule();
     }
+    this.applyPendingCommit(conversationId);
   }
 
   /**

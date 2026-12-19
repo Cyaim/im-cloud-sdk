@@ -46,9 +46,12 @@ describe('cold start', () => {
     // travels in the snapshot rather than through a hook on the store, so a store that never
     // heard of scoping still cannot defeat it.
     const store = new RecordingCursorStore();
-    const { client } = await openClient({ cursorStore: store, userId: 'bob' });
+    const { client, delivered } = await openClient({ cursorStore: store, userId: 'bob' });
 
     assert.equal(store.loadCount, 1);
+    // A commit lands only at or below what was received contiguously (CONTRACT §5.2(4)).
+    for (let seq = 1; seq <= 5; seq++) FakeSocket.latest.push('evt.message', message('c1', seq));
+    await until(() => delivered.length === 5);
     await client.commit('c1', 5);
     await client.flushCursors();
 
@@ -257,9 +260,12 @@ describe('the two cursors', () => {
     assert.deepEqual(next.requestsTo('conn.sync')[0]!.body.convSeqs, { c1: 3 });
   });
 
-  it('resets delivered to committed on reconnect, so an uncommitted message is delivered again', async () => {
-    // Without the reset the redelivery we just asked for is dropped as a duplicate by the very
-    // cursor that was too far ahead.
+  it('resets delivered to the baseline on reconnect: not again in this process, again after a cold start (deliveredResetsToBaselineOnReconnect)', async () => {
+    // CONTRACT §10 case 7, §5.2(2). The reset is to max(committedSeq, mark): what this process
+    // handed over is not handed over again because the socket reconnected, and the server's
+    // `gapsFrom` (computed from committedSeq) does not drag the repair back below it. A new process
+    // has no mark, so it replays everything above committedSeq.
+    // Until 2026-12-20 this case was `deliveredResetsToCommittedOnReconnect` and asserted [4, 5, 4, 5].
     const store = new RecordingCursorStore({ convSeqs: { c1: 3 }, conversationCursor: 0 });
     const { client, delivered } = await openClient({ cursorStore: store });
 
@@ -273,31 +279,51 @@ describe('the two cursors', () => {
     next.open();
     await until(() => next.requestsTo('conn.sync').length > 0);
 
-    assert.equal(client.deliveredSeq('c1'), 3);
+    assert.equal(client.deliveredSeq('c1'), 5, 'the baseline is the mark, not committedSeq');
+    assert.deepEqual(next.requestsTo('conn.sync')[0]!.body.convSeqs, { c1: 3 }, 'convSeqs still reports committedSeq');
 
     next.replyLatest('conn.sync', {
       conversations: [{ conversationId: 'c1', maxSeq: 5, updatedAt: 1767225600000 }],
       gapsFrom: { c1: 4 },
       hasMore: false,
     });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(next.requestsTo('msg.sync').length, 0, 'nothing owed above the baseline');
+    assert.deepEqual(delivered.map((m) => m.seq), [4, 5]);
 
-    await until(() => next.requestsTo('msg.sync').length > 0);
-    const repair = next.requestsTo('msg.sync')[0]!;
-    next.reply(repair.id, 'msg.sync', {
+    // A cold start on the same store: no mark, so the baseline is committedSeq and 4, 5 come again.
+    client.disconnect();
+    FakeSocket.reset();
+    const restarted = await openClient({ cursorStore: new RecordingCursorStore(store.last ?? { convSeqs: { c1: 3 }, conversationCursor: 0 }) }, null);
+    const socket = FakeSocket.latest;
+    await until(() => socket.requestsTo('conn.sync').length > 0);
+    assert.deepEqual(socket.requestsTo('conn.sync')[0]!.body.convSeqs, { c1: 3 });
+    assert.equal(restarted.client.deliveredSeq('c1'), 3);
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 5, updatedAt: 1767225600000 }],
+      gapsFrom: { c1: 4 },
+      hasMore: false,
+    });
+    await until(() => socket.requestsTo('msg.sync').length > 0);
+    const repair = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(repair.body.fromSeq, 4);
+    socket.reply(repair.id, 'msg.sync', {
       conversationId: 'c1',
       messages: [message('c1', 4), message('c1', 5)],
       maxSeq: 5,
       hasMore: false,
     });
-
-    await until(() => delivered.length === 4);
-    assert.deepEqual(delivered.map((m) => m.seq), [4, 5, 4, 5]);
+    await until(() => restarted.delivered.length === 2);
+    assert.deepEqual(restarted.delivered.map((m) => m.seq), [4, 5]);
   });
 
   it('ignores a commit that would walk a cursor backwards', async () => {
     // Monotonic, and not an error: an app re-deriving its cursors from its own database on startup
     // is the recommended repair after a load failure, and it must be safe to run unconditionally.
-    const { client } = await openClient();
+    const { client, delivered } = await openClient();
+    // A commit lands only at or below what was received contiguously (CONTRACT §5.2(4)).
+    for (let seq = 1; seq <= 10; seq++) FakeSocket.latest.push('evt.message', message('c1', seq));
+    await until(() => delivered.length === 10);
 
     client.commit('c1', 10);
     client.commit('c1', 4);
@@ -322,7 +348,10 @@ describe('the two cursors', () => {
 
   it('persists a commit through the store', async () => {
     const store = new RecordingCursorStore();
-    const { client } = await openClient({ cursorStore: store });
+    const { client, delivered } = await openClient({ cursorStore: store });
+    // A commit lands only at or below what was received contiguously (CONTRACT §5.2(4)).
+    for (let seq = 1; seq <= 12; seq++) FakeSocket.latest.push('evt.message', message('c1', seq));
+    await until(() => delivered.length === 12);
 
     client.commit('c1', 12);
     await client.flushCursors();
@@ -335,12 +364,17 @@ describe('the two cursors', () => {
     // A lost debounced commit costs one duplicate delivery; a lost adoption write costs silent
     // permanent data loss. That asymmetry is why one of these is allowed to be late.
     const store = new RecordingCursorStore();
-    const { client } = await openClient({ cursorStore: store, cursorFlushIntervalMs: 50 });
+    const { client, delivered } = await openClient({ cursorStore: store, cursorFlushIntervalMs: 50 });
+    // A commit lands only at or below what was received contiguously (CONTRACT §5.2(4)). The live
+    // first sight of c1 is an adoption at 0, flushed at once — that write is not a commit.
+    for (let seq = 1; seq <= 3; seq++) FakeSocket.latest.push('evt.message', message('c1', seq));
+    await until(() => delivered.length === 3);
+    const before = store.saves.length;
 
     client.commit('c1', 1);
     client.commit('c1', 2);
     client.commit('c1', 3);
-    assert.deepEqual(store.saves, [], 'three commits inside the window must not be three writes');
+    assert.equal(store.saves.length, before, 'three commits inside the window must not be three writes');
 
     FakeSocket.latest.die();
     await until(() => FakeSocket.instances.length >= 2);
@@ -489,7 +523,16 @@ describe('cursor store factories', () => {
       await until(() => FakeSocket.instances.length > 0);
       FakeSocket.latest.open();
       await until(() => FakeSocket.latest.requestsTo('conn.sync').length > 0);
-      FakeSocket.latest.replyLatest('conn.sync', { conversations: [], gapsFrom: {}, hasMore: false });
+      // Adopted at 249, then 250 received live: a commit lands only at or below what was received
+      // contiguously (CONTRACT §5.2(4)), so the commit needs something under it.
+      FakeSocket.latest.replyLatest('conn.sync', {
+        conversations: [{ conversationId: 'c1', maxSeq: 249, updatedAt: 1767225600000 }],
+        gapsFrom: {},
+        hasMore: false,
+      });
+      await until(() => first.committedSeq('c1') === 249);
+      FakeSocket.latest.push('evt.message', message('c1', 250));
+      await until(() => first.deliveredSeq('c1') === 250);
 
       first.commit('c1', 250);
       await first.flushCursors();

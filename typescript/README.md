@@ -74,7 +74,9 @@ higher of `committedSeq` and what this process has already handed you without a 
 
 If you never call `commit()`, `committedSeq` stays where the SDK adopted the conversation. The SDK
 cannot infer durability for you: a listener returning means the message reached memory, which is
-exactly the state a crash loses.
+exactly the state a crash loses. A `commit()` above a hole — a stretch the SDK has not managed to
+fetch yet — is held, and lands when the hole is repaired; the stored cursor never steps over a
+message you have not been handed.
 
 Delivery is therefore **at-least-once**. A cold start redelivers everything you have not committed,
 and a gap repair can hand a message over twice. **Be idempotent on `messageId`.** Within one

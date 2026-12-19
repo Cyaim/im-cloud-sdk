@@ -450,14 +450,19 @@ export class ImClient {
    * means the message reached memory, which is exactly the state a crash loses. Monotonic: a lower
    * seq is ignored rather than an error, so re-deriving cursors from your own database on startup
    * is always safe.
+   *
+   * A commit never carries the stored cursor over a hole (CONTRACT §5.2(4)): one above what this
+   * process received contiguously is held, and lands when the hole below it has been repaired.
    */
   commit(conversationId: string, seq: number): void {
     this.cursors.commit(conversationId, asLong(seq));
   }
 
   /**
-   * Highest seq handed to this process. Memory only; resets to `committedSeq` on every connect — or,
-   * for a conversation never committed, to what this process received contiguously (CONTRACT §5.2).
+   * Highest seq handed to this process. Memory only; resets on every connect to
+   * `max(committedSeq, what this process received contiguously)` (CONTRACT §5.2(2)) — so a
+   * reconnect does not hand over again what was already handed over, while a cold start replays
+   * everything above `committedSeq`.
    */
   deliveredSeq(conversationId: string): number {
     return this.cursors.deliveredSeq(conversationId);
@@ -643,24 +648,50 @@ export class ImClient {
 
   /** The live path. Shares its repair with the resume path — see {@link repairRange}. */
   private async deliverLive(message: ImMessage): Promise<void> {
-    const conversationId = message.conversationId;
-    const delivered = this.cursors.deliveredSeq(conversationId);
+    if (await this.advanceTo(message.conversationId, message.seq)) {
+      this.emit(message);
+    }
+  }
 
-    if (message.seq <= delivered) {
-      // Already seen. Reconnect replay makes this routine and it must be silent.
-      return;
+  /**
+   * Brings a conversation up to a seq learned live — a pushed message, or the acknowledgement of
+   * this device's own send — and says whether that seq is new. One implementation for both, so the
+   * two cannot drift (CONTRACT §5.5, §5.7):
+   *
+   * - **First sight** (no snapshot entry, nothing received by this process): adopt at `seq − 1` and
+   *   flush that write **before** anything is handed over (rule B). Without the entry the next cold
+   *   start adopts a newer `maxSeq` and drops whatever landed while the process was away. Not done
+   *   while the store is unusable (§5.8) — then the seq simply starts the mark.
+   * - **Known, and above `deliveredSeq + 1`**: repair the hole first, deliver it, then advance. That
+   *   holds for an own-send acknowledgement as much as for a pushed message: advancing first would
+   *   make the next live message look contiguous, and nothing on this connection would ask for the
+   *   hole. "Known" is not "`deliveredSeq > 0`" — a conversation adopted at 0 whose first live seq is
+   *   3 owes 1 and 2.
+   *
+   * 实时首见：先按 seq−1 采纳并刷盘，再交出；已知会话跳号（推送的消息或自己发送的回执都一样）：先补下面的洞，再推进。
+   */
+  private async advanceTo(conversationId: string, seq: number): Promise<boolean> {
+    if (!this.cursors.knows(conversationId) && !this.cursors.loadFailed) {
+      await this.cursors.adopt(conversationId, seq - 1);
     }
 
-    if (delivered > 0 && message.seq > delivered + 1) {
-      await this.repairRange(conversationId, delivered + 1, message.seq - 1);
+    const delivered = this.cursors.deliveredSeq(conversationId);
+
+    if (seq <= delivered) {
+      // Already seen. Reconnect replay makes this routine and it must be silent.
+      return false;
+    }
+
+    if (this.cursors.knows(conversationId) && seq > delivered + 1) {
+      await this.repairRange(conversationId, delivered + 1, seq - 1);
 
       // The repair may have skipped past this message (an oversized gap moves the cursor to the far
       // end), in which case it is now a duplicate.
-      if (message.seq <= this.cursors.deliveredSeq(conversationId)) return;
+      if (seq <= this.cursors.deliveredSeq(conversationId)) return false;
     }
 
-    this.cursors.markDelivered(conversationId, message.seq);
-    this.emit(message);
+    this.cursors.markDelivered(conversationId, seq);
+    return true;
   }
 
   /**
@@ -711,18 +742,17 @@ export class ImClient {
       for (const candidate of page.messages ?? []) {
         const repaired = this.normalize(candidate);
         if (repaired.seq > highest) highest = repaired.seq;
-        // For a conversation never committed, the duplicate test is the contiguous received mark,
-        // not `deliveredSeq`. The live path can push `deliveredSeq` past a hole whose own repair
-        // failed (12 handed over, 4..11 never fetched); judging this window against it would drop
-        // 4..11 as "already seen", and the window mark below would then step over them for good.
-        // Against the mark, everything above it is handed over — the hole once, the seqs above the
-        // hole a second time (at-least-once) — so nothing returned here is ever withheld outside
-        // the contiguous range, which is what makes stepping over the window safe.
-        // 从未提交的会话按「连续已收到」判重，而不是按 deliveredSeq：后者可能已越过一个补洞失败的洞。
-        const fresh =
-          repaired.seq > this.cursors.deliveredSeq(conversationId) ||
-          (this.cursors.committedSeq(conversationId) <= 0 &&
-            repaired.seq > this.cursors.receivedSeq(conversationId));
+        // The duplicate test is the contiguous received mark, never `deliveredSeq`, for every
+        // conversation — committed or not (CONTRACT §5.2(2), rule A). The live path can push
+        // `deliveredSeq` past a hole whose own repair failed (12 handed over, 4..11 never fetched);
+        // judging this window against it would drop 4..11 as "already seen", and the window mark
+        // below would then step over them for good. Against the mark, everything above it is handed
+        // over — the hole once, the seqs above the hole a second time (at-least-once) — so nothing
+        // returned here is ever withheld outside the contiguous range, which is what makes stepping
+        // over the window safe. With no record at all, nothing returned is a duplicate.
+        // 判重一律按「连续已收到」（mark），而不是 deliveredSeq：后者可能已越过一个补洞失败的洞。
+        const mark = this.cursors.markOf(conversationId);
+        const fresh = mark === undefined || repaired.seq > mark;
         if (fresh) {
           this.cursors.markDelivered(conversationId, repaired.seq);
           this.emit(repaired);
@@ -778,8 +808,9 @@ export class ImClient {
    *
    * Three things here are easy to get wrong and each is its own silent loss:
    *
-   * - **The reset.** `deliveredSeq := committedSeq` first, or the redelivery we are about to ask
-   *   for is dropped as duplicate by the very cursor that was too far ahead.
+   * - **The reset.** `deliveredSeq := max(committedSeq, mark)` first, for every conversation, or
+   *   the repair we are about to ask for is dropped as duplicate by the very cursor that was too far
+   *   ahead — and not back to `committedSeq`, or what was handed over is handed over again.
    * - **Paging.** `conn.sync` returns at most 200 conversations per page. Stopping after one page
    *   means a user with more than 200 gets gaps reported only for the first of them.
    * - **When `conversationCursor` moves.** The list is sorted by `updatedAt` **descending**, so
@@ -796,7 +827,7 @@ export class ImClient {
 
     const generation = ++this.resumeGeneration;
 
-    this.cursors.resetDeliveredToCommitted();
+    this.cursors.resetDeliveredToBaseline();
     // The flush before `conn.sync` is one of the three points a debounced write may not be late for.
     await this.cursors.flush();
 
@@ -833,26 +864,30 @@ export class ImClient {
           // requested — a lost adoption write recreates the original bug on the next cold start.
           if (!this.cursors.knows(conversationId)) {
             adoptions.push(this.cursors.adopt(conversationId, maxSeq));
-          } else if (this.cursors.committedSeq(conversationId) <= 0) {
-            // Known, but never committed. `ConnController.Sync` only reports a gap for a
-            // conversation whose `convSeqs` position is above zero, so for this one no `gapsFrom`
-            // entry will ever come: the range is ours to compute, from what this process received
-            // contiguously. Leaving it to the server is "neither adopted nor repaired".
-            const from = this.cursors.baselineSeq(conversationId) + 1;
-            if (maxSeq >= from) repairs.set(conversationId, from);
+          } else {
+            // Known: the range is ours to compute, from the baseline (CONTRACT §5.6 step 3, rule A).
+            // `ConnController.Sync` diffs against `convSeqs` — `committedSeq` — and only for a
+            // position above zero, so its `gapsFrom` is absent for a never-committed conversation
+            // ("neither adopted nor repaired") and too low for one this process has received past
+            // its commit (a replay of what was already handed over). Recorded even when it is
+            // empty, so that a `gapsFrom` entry below the baseline cannot win in step 4.
+            // 已知会话一律自算起点 baseline+1；空区间也记下，免得服务端那个更低的 gapsFrom 顶上来。
+            repairs.set(conversationId, this.cursors.baselineSeq(conversationId) + 1);
           }
         }
 
         await Promise.all(adoptions);
 
-        // For everything that has committed, the server already worked out which conversations we
-        // are behind on, so a cold device does not have to diff the whole list itself.
+        // Step 4: merge with the server's `gapsFrom`; for the same conversation the self-computed
+        // `fromSeq` wins. What is left is a conversation this page listed in `gapsFrom` but that we
+        // neither knew nor adopted here — not expected, and harmless to honour.
         for (const [conversationId, from] of Object.entries(result.gapsFrom ?? {})) {
           if (!repairs.has(conversationId)) repairs.set(conversationId, asLong(from));
         }
 
         for (const [conversationId, from] of repairs) {
           const toSeq = maxSeqs.get(conversationId) ?? 0;
+          if (toSeq - from + 1 <= 0) continue; // step 4: nothing owed
           await this.enqueue(conversationId, () => this.repairRange(conversationId, from, toSeq));
         }
 
@@ -922,10 +957,23 @@ export class ImClient {
    * Our own send advances `deliveredSeq` so the server's echo of it is recognised as a duplicate.
    * It does **not** commit: the application has not stored it yet, and only the application knows
    * when it has.
+   *
+   * It goes through the conversation's queue and {@link advanceTo}, exactly like a pushed message
+   * (CONTRACT §5.5): an acknowledgement above `deliveredSeq + 1` means other people's messages
+   * landed below ours, and they are repaired and handed over **before** the cursor moves. Advancing
+   * first, as this did until 2026-12-20, made the next live message look contiguous and left the
+   * hole for a reconnect that might be hours away. First sight is adopted at `seq − 1` here too.
+   *
+   * `send()` does not wait for this (as in Kotlin): the server has accepted the message, and making
+   * the caller's send wait behind a repair of the conversation would turn a hole into a slow send. A
+   * `commit` of the sent seq that arrives first is held until the mark reaches it (§5.2(4)).
    */
   private rememberOwnSend(result: SendMessageResult): void {
-    if (result.seq > 0) {
-      this.cursors.markDelivered(result.conversationId, result.seq);
+    if (result.seq > 0 && result.conversationId) {
+      const { conversationId, seq } = result;
+      void this.enqueue(conversationId, async () => {
+        await this.advanceTo(conversationId, seq);
+      });
     }
   }
 

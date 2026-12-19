@@ -16,6 +16,31 @@ endpoints. `1.0.0` is reserved for T0 + T1 complete on all five SDKs.
 
 Implements [`sdk/CONTRACT.md`](../CONTRACT.md) contract version `1.0`.
 
+### Changed (2026-12-20, one baseline for every conversation)
+
+CONTRACT §11.1, rules A, B and E (C and D follow). `contractVersion` stays `"1.0"` until all five
+SDKs carry the whole set.
+
+- **A reconnect no longer hands over again what this process already handed over.** On every
+  connect `deliveredSeq` resets to `max(committedSeq, what was received contiguously)` for every
+  conversation — committed ones too — and the resume run computes each known conversation's repair
+  range from there; the server's `gapsFrom` (which is computed from `committedSeq`) no longer drags
+  it back. A repair judges duplicates against the contiguous mark for every conversation, so a hole
+  the live path stepped past is handed over on the next run, not one reconnect later. A cold start
+  still replays everything above `committedSeq`. `ImCursors.resetDeliveredToCommitted()` is now
+  `resetDeliveredToBaseline()`.
+- **A conversation first seen live is adopted at `seq − 1`, flushed before the message is handed
+  over** — for a pushed message and for the acknowledgement of this device's own send. Before, it
+  existed only in memory, and the next cold start adopted a newer `maxSeq`, dropping what landed
+  while the app was closed. The live gap check is now "the conversation is known", not
+  "`deliveredSeq > 0`": a conversation adopted at 0 whose first live seq is 3 repairs 1 and 2 first.
+- **An own-send acknowledgement above a hole repairs the hole first**, through the conversation's
+  queue, and only then advances `deliveredSeq` (Kotlin and Unity already did). `send()` does not
+  wait for it.
+- **`commit` never carries the stored cursor over a hole.** A commit above what was received
+  contiguously is held and lands, whole, when the hole is repaired; until then the stored and
+  reported value does not move. A commit no longer advances `deliveredSeq` either.
+
 ### Added (2026-10-29, single-chat ids)
 
 - **`singleConversationId(a, b)`** — the id the server gives the single chat between two users,
