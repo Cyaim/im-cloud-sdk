@@ -215,6 +215,89 @@ describe('a conversation that is never committed', () => {
     assert.equal(socket.requestsTo('msg.sync')[0]!.body.fromSeq, 3);
   });
 
+  it('hands over a hole the live path stepped past, when the resume repair returns it', async () => {
+    // Reconnect; before conn.sync is answered, 12 arrives live and its own repair of 4..11 fails, so
+    // 12 is handed over with deliveredSeq at 12 and the contiguous mark still at 3. The resume repair
+    // of 4..12 then succeeds. Judged against deliveredSeq, 4..11 would be dropped as duplicates and
+    // the window would step the mark over them — lost for good.
+    const { client, delivered } = await openClient();
+    let socket = FakeSocket.latest;
+
+    for (let seq = 1; seq <= 3; seq++) socket.push('evt.message', message('c1', seq));
+    await until(() => delivered.length === 3);
+
+    socket = await reconnect();
+    socket.push('evt.message', message('c1', 12));
+    await until(() => socket.requestsTo('msg.sync').length > 0);
+    const live = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(live.body.fromSeq, 4);
+    assert.equal(live.body.toSeq, 11);
+    socket.reply(live.id, 'msg.sync', null, 1000);
+    await until(() => delivered.length === 4);
+    assert.equal(client.deliveredSeq('c1'), 12);
+
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 12, updatedAt: 1767225600000 }],
+      gapsFrom: {},
+      hasMore: false,
+    });
+    await until(() => socket.requestsTo('msg.sync').length > 1);
+    const resume = socket.requestsTo('msg.sync')[1]!;
+    assert.equal(resume.body.fromSeq, 4);
+    assert.equal(resume.body.toSeq, 12);
+    const window: Record<string, unknown>[] = [];
+    for (let seq = 4; seq <= 12; seq++) window.push(message('c1', seq));
+    socket.reply(resume.id, 'msg.sync', { conversationId: 'c1', messages: window, maxSeq: 12, hasMore: false });
+
+    // 4..11 handed over now, each once; 12 a second time (at-least-once).
+    await until(() => delivered.length === 13);
+    assert.deepEqual(delivered.map((m) => m.seq), [1, 2, 3, 12, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+    // And the mark is now honestly at 12: the next reconnect asks for nothing.
+    socket = await reconnect();
+    assert.equal(client.deliveredSeq('c1'), 12);
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 12, updatedAt: 1767225600000 }],
+      gapsFrom: {},
+      hasMore: false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(socket.requestsTo('msg.sync').length, 0);
+    assert.equal(delivered.length, 13);
+  });
+
+  it('steps the mark over a seq hidden from this user, so reconnects stop repairing it', async () => {
+    // 3 is hidden: the live repair of 3 comes back empty with hasMore false. Without stepping the mark
+    // over it, every later reconnect would resume from 3 and replay everything after it.
+    const { client, delivered } = await openClient();
+    let socket = FakeSocket.latest;
+
+    socket.push('evt.message', message('c1', 1));
+    socket.push('evt.message', message('c1', 2));
+    await until(() => delivered.length === 2);
+    socket.push('evt.message', message('c1', 4));
+    await until(() => socket.requestsTo('msg.sync').length > 0);
+    const repair = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(repair.body.fromSeq, 3);
+    assert.equal(repair.body.toSeq, 3);
+    socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: [], maxSeq: 4, hasMore: false });
+    await until(() => delivered.length === 3);
+
+    for (let round = 0; round < 2; round++) {
+      socket = await reconnect();
+      assert.equal(client.deliveredSeq('c1'), 4);
+      socket.replyLatest('conn.sync', {
+        conversations: [{ conversationId: 'c1', maxSeq: 4, updatedAt: 1767225600000 }],
+        gapsFrom: {},
+        hasMore: false,
+      });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      assert.equal(socket.requestsTo('msg.sync').length, 0, `reconnect ${round + 1} repaired again`);
+    }
+
+    assert.deepEqual(delivered.map((m) => m.seq), [1, 2, 4]);
+  });
+
   it('resumes from a skipped-to position, not from before the declined range', async () => {
     const { client, delivered, reloads } = await openClient({ maxAutoRepairSeq: 10 });
     let socket = FakeSocket.latest;

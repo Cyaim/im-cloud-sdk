@@ -523,6 +523,11 @@ Invariants, all five languages:
    an adopted-at-0 conversation, and 1 and 2 are lost for good.
    The mark only moves contiguously, or across a `msg.sync` window the server answered in full (seqs
    hidden from this user are not holes); a page with `hasMore` that returned nothing does not move it.
+   A seq the window **returned but did not hand over** must never be stepped over. So for such a
+   conversation, a repair judges duplicates against the mark, not against `deliveredSeq`: the live
+   path can push `deliveredSeq` past a hole whose own repair failed, and a window judged against it
+   would drop the hole as "already seen" and then step over it. Every returned seq above the mark is
+   handed over (those above the hole a second time — at-least-once).
 3. `convSeqs` is built from `committedSeq`, never from `deliveredSeq`. `docs/SPEC-02-protocol.md`
    §3.3 already says this in one line — "`convSeqs` 报的是已落库的 seq，不是收到过的 seq" — and four
    SDKs report the wrong one.

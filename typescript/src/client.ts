@@ -711,7 +711,19 @@ export class ImClient {
       for (const candidate of page.messages ?? []) {
         const repaired = this.normalize(candidate);
         if (repaired.seq > highest) highest = repaired.seq;
-        if (repaired.seq > this.cursors.deliveredSeq(conversationId)) {
+        // For a conversation never committed, the duplicate test is the contiguous received mark,
+        // not `deliveredSeq`. The live path can push `deliveredSeq` past a hole whose own repair
+        // failed (12 handed over, 4..11 never fetched); judging this window against it would drop
+        // 4..11 as "already seen", and the window mark below would then step over them for good.
+        // Against the mark, everything above it is handed over — the hole once, the seqs above the
+        // hole a second time (at-least-once) — so nothing returned here is ever withheld outside
+        // the contiguous range, which is what makes stepping over the window safe.
+        // 从未提交的会话按「连续已收到」判重，而不是按 deliveredSeq：后者可能已越过一个补洞失败的洞。
+        const fresh =
+          repaired.seq > this.cursors.deliveredSeq(conversationId) ||
+          (this.cursors.committedSeq(conversationId) <= 0 &&
+            repaired.seq > this.cursors.receivedSeq(conversationId));
+        if (fresh) {
           this.cursors.markDelivered(conversationId, repaired.seq);
           this.emit(repaired);
         }
