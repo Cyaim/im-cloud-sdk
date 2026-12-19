@@ -85,7 +85,11 @@ Cyaim client SDKs, and this design is the fix. The whole model is `sdk/CONTRACT.
 Consequences worth knowing before you ship:
 
 - **Delivery is at-least-once.** Be idempotent on `ImMessage.MessageId`. A message delivered but not
-  committed is delivered again after the next reconnect, which is the mechanism working.
+  committed is delivered again after the next cold start, and a gap repair can hand a message over
+  twice, which is the mechanism working. Within one process, a reconnect does not replay what was
+  already handed to you. A game that never commits replays from the adoption point on every cold
+  start, and past 500 messages (`MaxAutoRepairSeq`) that becomes a whole-conversation reload
+  (`ConversationNeedsReload`) instead.
 - **A game with no local store can commit straight from the handler.** "Durable" then means "as
   durable as this game gets". That is honest, and it is still better than the SDK assuming it,
   because the choice is visible in your code rather than hidden in ours.

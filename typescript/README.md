@@ -68,15 +68,19 @@ messages that arrived while your app was closed actually show up.
 The SDK keeps two positions per conversation. `deliveredSeq` is the highest seq it has handed to
 you in this process — in memory, used for ordering and de-duplication. `committedSeq` is the
 highest seq *you* have said you durably stored; it is written to the cursor store and it is the
-number reported to the server on reconnect. On every connect the SDK resets `deliveredSeq` to
-`committedSeq`, asks `conn.sync` for everything past it, and repairs the gap.
+number reported to the server on reconnect. On every connect the SDK resets `deliveredSeq` to the
+higher of `committedSeq` and what this process has already handed you without a hole, asks
+`conn.sync` for everything past it, and repairs the gap.
 
-If you never call `commit()`, `committedSeq` stays at zero, the server is told you hold nothing, and
-nothing is ever backfilled. The SDK cannot infer durability for you: a listener returning means the
-message reached memory, which is exactly the state a crash loses.
+If you never call `commit()`, `committedSeq` stays where the SDK adopted the conversation. The SDK
+cannot infer durability for you: a listener returning means the message reached memory, which is
+exactly the state a crash loses.
 
-Delivery is therefore **at-least-once**. Reconnects, gap repairs and an uncommitted crash all
-redeliver. **Be idempotent on `messageId`.**
+Delivery is therefore **at-least-once**. A cold start redelivers everything you have not committed,
+and a gap repair can hand a message over twice. **Be idempotent on `messageId`.** Within one
+process, a reconnect does not replay what was already handed to you. An app that never commits
+replays from the adoption point on every cold start, and past 500 messages
+(`maxAutoRepairSeq`) that becomes a whole-conversation reload (`onConversationNeedsReload`) instead.
 
 **The cursor store and your message store have one lifetime.** Whatever destroys one destroys the
 other, cursors first. Clearing messages while keeping cursors shows an empty conversation that will
@@ -149,7 +153,8 @@ When an arriving message skips a number the SDK pulls the missing range with `ms
 delivering, so the application never sees a conversation jump forward and then fill in behind it.
 The server clamps `msg.sync` to 500 rows and reports `hasMore` on the *raw* window — a short page is
 normal — so the repair loops on `hasMore`, never on how many messages came back. `conn.sync` pages
-the same way, and `conversationCursor` only advances once a run has read every page.
+the same way, and `conversationCursor` only advances once a run has read every page and every
+repair it started has settled.
 
 **Swaps an expired token without reconnecting.** A request answered `1101` triggers `conn.reauth` on
 the socket that is already open, then the request is reissued once. On the flaky network where

@@ -101,9 +101,11 @@ Three rules follow, and they are why the API looks the way it does:
   process's memory, which is exactly the state a crash loses. Call `im.commit(conversationId, seq)`
   after your own write completes. It is monotonic, so a lower seq is ignored rather than an error —
   which is also how you re-derive cursors from your own database if you ever need to.
-- **Delivery is at-least-once.** On every reconnect `deliveredSeq` is pulled back to
-  `committedSeq`, so anything delivered but never committed is delivered again. Be idempotent on
-  `ImMessage.messageId`.
+- **Delivery is at-least-once.** A cold start redelivers anything delivered but never committed,
+  and a gap repair can hand a message over twice. Be idempotent on `ImMessage.messageId`.
+  Within one process, a reconnect does not replay what was already handed to you. An app that never
+  commits replays from the adoption point on every cold start, and past 500 messages
+  (`maxAutoRepairSeq`) that becomes a whole-conversation reload (`conversationNeedsReload`) instead.
 - **The cursor store and your message store have one lifetime.** Whatever destroys one destroys the
   other, cursors first. Clearing messages but keeping cursors leaves an empty conversation that
   will never refill; clearing cursors but keeping messages costs a full re-download. `im.logout()`

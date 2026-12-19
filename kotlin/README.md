@@ -104,7 +104,11 @@ takes the directory from you — on Android `context.filesDir`, elsewhere whatev
 Three consequences to design around:
 
 - **Delivery is at-least-once. Be idempotent on `messageId`.** Anything you received but never
-  committed comes back after a reconnect — that is the mechanism working, not a bug.
+  committed comes back after a cold start, and a gap repair can hand a message over twice — that is
+  the mechanism working, not a bug. Within one process, a reconnect does not replay what was already
+  handed to you. An app that never commits replays from the adoption point on every cold start, and
+  past 500 messages (`maxAutoRepairSeq`) that becomes a whole-conversation reload
+  (`conversationNeedsReload`) instead.
 - **The cursor store and your message store have exactly one lifetime.** Whatever destroys one
   destroys the other, cursors first. Clearing messages while keeping cursors shows an empty
   conversation that will never refill; clearing cursors while keeping messages costs a full
@@ -142,8 +146,9 @@ window *before* removing rows you may not see, so a short page with more to come
 
 **Resumes across every page.** `conn.sync` returns at most 200 conversations. The list is sorted by
 `updatedAt` descending, so page one holds the newest timestamp — the SDK therefore reads every page
-and only then advances `conversationCursor`, because a cursor moved after a partial run hides every
-conversation on the pages that were never read, permanently.
+and only then — and only if every repair it started has settled — advances `conversationCursor`,
+because a cursor moved after a partial run hides every conversation on the pages that were never
+read, permanently.
 
 **Says when it gave up.** A gap wider than `maxAutoRepairSeq` (default 500) is not backfilled
 message by message. Both cursors jump the hole *and* the conversation id is raised on

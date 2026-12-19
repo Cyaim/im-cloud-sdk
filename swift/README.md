@@ -140,7 +140,10 @@ for await message in im.messages() {
 re-derive cursors from your own database in any order after a failure.
 
 Delivery is therefore **at-least-once**. A message you were handed but never committed is delivered
-again after a reconnect. **Be idempotent on `messageId`.**
+again after a cold start, and a gap repair can hand a message over twice. **Be idempotent on
+`messageId`.** Within one process, a reconnect does not replay what was already handed to you. An
+app that never commits replays from the adoption point on every cold start, and past 500 messages
+(`maxAutoRepairSeq`) that becomes a whole-conversation reload (`.conversationNeedsReload`) instead.
 
 ### The store is a required argument
 
