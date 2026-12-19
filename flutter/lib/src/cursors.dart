@@ -243,9 +243,10 @@ class ImCursors {
   /// The seq at or below which a message a **repair** returned is a duplicate.
   ///
   /// `deliveredSeq` for a conversation that has committed — unchanged. For one that never has, the
-  /// lower of `deliveredSeq` and the received mark (when there is one): `deliveredSeq` can sit
-  /// above a hole there (our own send's seq is marked delivered), and judging the repair by it
-  /// would drop exactly the seqs the repair was asked for — after which the window's
+  /// lower of `deliveredSeq` and the received mark (0 when there is none): `deliveredSeq` can sit
+  /// above a hole there (our own send's seq is marked delivered; and while `deliveredSeq` is 0 the
+  /// live path does no gap detection, so any live message pushes it up), and judging the repair by
+  /// it would drop exactly the seqs the repair was asked for — after which the window's
   /// full answer moves the mark past them for good. Something in `(mark, deliveredSeq]` the
   /// application already had arrives once more, which is at-least-once doing its job.
   ///
@@ -253,9 +254,13 @@ class ImCursors {
   int repairFloorOf(String conversationId) {
     final int delivered = deliveredOf(conversationId);
     if (committedOf(conversationId) > 0) return delivered;
-    // Handed over when above either: `seq > deliveredSeq || seq > receivedSeq`.
-    final int? received = _received[conversationId];
-    if (received == null) return delivered;
+    // Handed over when above either: `seq > deliveredSeq || seq > receivedSeq`. No mark counts as
+    // 0 *here* — this is only the duplicate floor, not the mark's base (that one stays nullable in
+    // [_receivedBase]). Falling back to deliveredSeq instead loses messages: a snapshot entry of 0
+    // whose first live seq was not 1 has no mark, a reconnect resets deliveredSeq to 0, any live
+    // message during the conn.sync round trip pushes it up unchecked, and the repair of 1..N would
+    // then be dropped whole while the window's full answer moves the mark past it.
+    final int received = _received[conversationId] ?? 0;
     return received < delivered ? received : delivered;
   }
 

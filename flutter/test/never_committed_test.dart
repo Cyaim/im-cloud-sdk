@@ -459,6 +459,79 @@ void main() {
     });
   });
 
+  group('a conversation adopted at zero whose first live seq was not 1', () {
+    test('a live message during the conn.sync round trip does not turn the repair into duplicates',
+        () async {
+      // S2 review P3. The snapshot holds {c1: 0}; this process first receives 5, so there is no
+      // received mark (only seq 1 could start one). The reconnect resets deliveredSeq to 0, and at
+      // 0 the live path does no gap detection, so 13 arriving while conn.sync is pending pushes it
+      // to 13. Judging the resume's repair of 1..12 by deliveredSeq would drop all of it and the
+      // window's full answer would then move the mark to 12 — 1..4 and 6..12 lost for good.
+      final RecordingCursorStore store = RecordingCursorStore(
+        initial: const ImCursorSnapshot(convSeqs: <String, int>{'c1': 0}),
+      );
+      final FakeGateway gateway = FakeGateway();
+      final List<FakeRequest> pendingSyncs = <FakeRequest>[];
+      int syncCalls = 0;
+      gateway.on('conn.sync', (FakeRequest request) {
+        syncCalls++;
+        if (syncCalls == 2) {
+          pendingSyncs.add(request);
+          return const FakeSilence();
+        }
+        return FakeData(resumePage(conversations: <Map<String, dynamic>>[
+          if (syncCalls > 2) conversationView('c1', maxSeq: 13, updatedAt: 11),
+        ]));
+      });
+      gateway.on('msg.sync', serveRange);
+
+      final ImClient client = await connectedClient(gateway, cursorStore: store);
+      final List<int> delivered = <int>[];
+      client.messages.listen((ImMessage m) => delivered.add(m.seq));
+
+      gateway.socket.deliver(push('evt.message', message('c1', 5)));
+      await pumpUntil(() => delivered.length == 1);
+
+      await reconnect(gateway);
+      gateway.socket.deliver(push('evt.message', message('c1', 13)));
+      await pumpUntil(() => delivered.length == 2, because: 'the live 13 never arrived');
+      expect(gateway.callsTo('msg.sync'), 0,
+          reason: 'at deliveredSeq 0 there is no live gap check');
+
+      gateway.socket.deliver(reply(
+        pendingSyncs.single.id,
+        'conn.sync',
+        resumePage(conversations: <Map<String, dynamic>>[
+          conversationView('c1', maxSeq: 12, updatedAt: 10),
+        ]),
+      ));
+      await pumpUntil(() => gateway.callsTo('msg.sync') == 1, because: 'the resume did not repair');
+      expect(gateway.requestsTo('msg.sync')[0].body['fromSeq'], 1);
+      expect(gateway.requestsTo('msg.sync')[0].body['toSeq'], 12);
+      await pumpUntil(() => delivered.length == 14,
+          because: 'the repair was dropped as duplicates');
+      expect(delivered, <int>[5, 13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+      await settle(20);
+
+      // 13 arrived above the mark (12), so the next reconnect owes it once more — bounded
+      // at-least-once — and nothing below it.
+      await reconnect(gateway);
+      await pumpUntil(() => gateway.callsTo('msg.sync') == 2);
+      expect(gateway.requestsTo('msg.sync')[1].body['fromSeq'], 13);
+      expect(gateway.requestsTo('msg.sync')[1].body['toSeq'], 13);
+      await pumpUntil(() => delivered.length == 15);
+      await settle(20);
+
+      // After that, nothing is owed at all.
+      await reconnect(gateway);
+      await settle(20);
+      expect(gateway.callsTo('msg.sync'), 2);
+      expect(delivered, <int>[5, 13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(client.committedSeq('c1'), 0);
+      await client.dispose();
+    });
+  });
+
   group('the received mark', () {
     Future<(ImCursors, RecordingCursorStore)> loaded([ImCursorSnapshot? initial]) async {
       final RecordingCursorStore store = RecordingCursorStore(initial: initial);
@@ -580,6 +653,18 @@ void main() {
       cursors.markDelivered('c1', 12);
       expect(cursors.deliveredOf('c1'), 12);
       expect(cursors.repairFloorOf('c1'), 3);
+    });
+
+    test('with no mark, the repair floor of a never-committed conversation is 0', () async {
+      final (ImCursors cursors, _) =
+          await loaded(const ImCursorSnapshot(convSeqs: <String, int>{'c1': 0}));
+
+      // A record of 0 only lets seq 1 start the mark, so 12 leaves no mark at all...
+      cursors.markDelivered('c1', 12);
+      expect(cursors.deliveredOf('c1'), 12);
+      expect(cursors.receivedOf('c1'), 0);
+      // ...and every repaired seq must then be handed over: `seq > delivered || seq > 0`.
+      expect(cursors.repairFloorOf('c1'), 0);
     });
 
     test('forgetReceived and clear drop the marks', () async {
