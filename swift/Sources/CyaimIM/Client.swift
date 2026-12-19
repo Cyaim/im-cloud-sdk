@@ -98,6 +98,19 @@ public actor ImClient {
     /// reached the app's memory, which is exactly the state a crash loses.
     private var committed: [String: Int64] = [:]
 
+    /// What this process has received, per conversation, as a **contiguous** high-water mark.
+    ///
+    /// Memory only: never written to the store, never reported in `convSeqs`, and — unlike
+    /// ``delivered`` — not cleared by the reconnect reset. It is the baseline for a conversation the
+    /// application has been shown but has never committed (no entry, or an entry of 0), which the
+    /// server never reports a gap for (CONTRACT §5.2). Absent and 0 are different statements and are
+    /// never collapsed into one default: absent means the first seq received starts the mark, 0 means
+    /// everything from 1 is owed.
+    ///
+    /// 本进程已收到的连续高水位：只在内存、不写存储、不进 convSeqs，也不被重连的重置清掉。
+    /// 「没有记录」与「记录为 0」不合成同一个默认值。
+    private var received: [String: Int64] = [:]
+
     /// Largest `ConversationView.updatedAt` from a completed `conn.sync` run.
     private var conversationCursor: Int64 = 0
 
@@ -462,6 +475,9 @@ public actor ImClient {
         pushToken = nil
         pushEverRegistered = false
         pushRegisteredFor = nil
+        // The received mark belongs to this account's session and is never persisted; it must not
+        // make another account's conversations look known.
+        received.removeAll()
         await disconnect()
     }
 
@@ -551,6 +567,12 @@ public actor ImClient {
     /// `conn.sync` reports.
     public func committedSeq(in conversationId: String) -> Int64 {
         committed[conversationId] ?? 0
+    }
+
+    /// Highest `seq` this process has received **without a hole below it**, or 0 when it has none.
+    /// Memory only; not reset on reconnect. Internal: it exists for the tests of CONTRACT §5.2.
+    func receivedSeq(in conversationId: String) -> Int64 {
+        received[conversationId] ?? 0
     }
 
     /// The snapshot as it stands right now — what would be written if the store were flushed,
@@ -1159,6 +1181,7 @@ public actor ImClient {
         }
 
         delivered[message.conversationId] = max(delivered[message.conversationId] ?? 0, message.seq)
+        noteReceived(message.conversationId, seq: message.seq)
         emit(message)
     }
 
@@ -1181,6 +1204,7 @@ public actor ImClient {
         if seq > (delivered[conversationId] ?? 0) {
             delivered[conversationId] = seq
         }
+        noteReceived(conversationId, seq: seq)
     }
 
     /// Pulls `[fromSeq, toSeq]` and delivers it in order, paging until the server says it is done.
@@ -1231,17 +1255,46 @@ public actor ImClient {
                 return
             }
 
+            var pageHighest: Int64 = 0
+
             for message in result.messages.sorted(by: { $0.seq < $1.seq })
             where message.seq >= cursor && message.seq <= toSeq {
-                guard message.seq > (delivered[conversationId] ?? 0) else { continue }
-                delivered[conversationId] = message.seq
+                pageHighest = max(pageHighest, message.seq)
+
+                // A conversation never committed judges duplicates against the contiguous received
+                // mark, not against `delivered`: the live path can push `delivered` past a hole whose
+                // own repair failed, and judging against it would drop the hole as "already seen" and
+                // then step the mark over it (CONTRACT §5.2). Every returned seq above the mark is
+                // handed over — those above the hole a second time, which is at-least-once.
+                let alreadyDelivered = message.seq <= (delivered[conversationId] ?? 0)
+                let neverCommitted = (committed[conversationId] ?? 0) <= 0
+                let aboveMark = message.seq > (received[conversationId] ?? 0)
+                guard !alreadyDelivered || (neverCommitted && aboveMark) else { continue }
+
+                if !alreadyDelivered {
+                    delivered[conversationId] = message.seq
+                }
+                noteReceived(conversationId, seq: message.seq)
                 emit(message)
             }
 
-            guard result.hasMore else { break }
+            guard result.hasMore else {
+                // The server answered the whole window: seqs in it that did not come back are hidden
+                // from this user, not missing, so the contiguous received mark may step over them.
+                // Every seq that did come back was handed over unless it was already under the mark.
+                markRangeReceived(conversationId, from: cursor, through: toSeq)
+                break
+            }
 
             let next = (result.messages.map(\.seq).max() ?? result.maxSeq) + 1
             guard next > cursor else { break }
+
+            // Only a page that returned something says how far it read. An all-hidden page falls back
+            // to `maxSeq`, the conversation's maximum rather than how far this page scanned, so it may
+            // not move the received mark; at worst the next reconnect repairs that stretch once more.
+            if pageHighest > 0 {
+                markRangeReceived(conversationId, from: cursor, through: pageHighest)
+            }
             cursor = next
         }
     }
@@ -1259,6 +1312,9 @@ public actor ImClient {
         if toSeq > (delivered[conversationId] ?? 0) {
             delivered[conversationId] = toSeq
         }
+
+        // A declined span is handed to the application as "reload", not as a hole to resume from.
+        received[conversationId] = max(toSeq, received[conversationId] ?? 0)
 
         if cursorsUsable, toSeq > (committed[conversationId] ?? 0) {
             committed[conversationId] = toSeq
@@ -1326,9 +1382,14 @@ public actor ImClient {
                 // history into a UI that has never shown it. Never while the store is unreadable —
                 // a failed load and a fresh install are indistinguishable here, and that is exactly
                 // the confusion adoption must not resolve by guessing.
-                if cursorsUsable, committed[view.conversationId] == nil {
+                //
+                // "First sight" is no entry **and** nothing received by this process (§5.5). A
+                // conversation shown but never committed is known: adopting it here would take the
+                // newest `maxSeq` and silently drop everything that landed while the socket was down.
+                if cursorsUsable, !knows(view.conversationId) {
                     committed[view.conversationId] = view.maxSeq
                     delivered[view.conversationId] = view.maxSeq
+                    received[view.conversationId] = max(view.maxSeq, received[view.conversationId] ?? 0)
                     saveIsPending = true
                     adoptedSomething = true
                 }
@@ -1355,7 +1416,17 @@ public actor ImClient {
                 // emits one when the client reported a non-zero seq (`ConnController.Sync` guards
                 // on `known > 0`), so a conversation we hold at 0 produces no entry at all. Taking
                 // the later of the two means a client is never at the mercy of that guard.
-                let fromSeq = max((committed[conversationId] ?? 0) + 1, result.gapsFrom[conversationId] ?? 0)
+                //
+                // A conversation never committed (no entry, or 0) resumes from what this process
+                // received contiguously instead (§5.2, §5.6 step 3): the range is ours to compute,
+                // and for it the self-computed start wins over any `gapsFrom` entry.
+                let committedPosition = committed[conversationId] ?? 0
+                let fromSeq: Int64
+                if committedPosition <= 0 {
+                    fromSeq = baselineSeq(conversationId) + 1
+                } else {
+                    fromSeq = max(committedPosition + 1, result.gapsFrom[conversationId] ?? 0)
+                }
                 guard toSeq >= fromSeq else { continue }
 
                 await repair(conversationId, from: fromSeq, to: toSeq)
@@ -1383,8 +1454,63 @@ public actor ImClient {
         await flushCursors()
     }
 
+    /// §5.2(2). A conversation never committed (no entry, or 0) resets to what this process received
+    /// contiguously instead: it has no committed position to go back to, and going back to zero
+    /// would let the first live message after the reconnect skip gap detection altogether.
+    /// Conversations that have committed keep the at-least-once redelivery past `committedSeq`.
     private func resetDeliveredToCommitted() {
         delivered = committed
+        for (conversationId, seq) in received where seq > 0 && (committed[conversationId] ?? 0) <= 0 {
+            delivered[conversationId] = seq
+        }
+    }
+
+    // MARK: - The received mark (CONTRACT §5.2)
+
+    /// Not first sight (§5.5): the loaded snapshot has an entry for it, or this process has received
+    /// something in it.
+    private func knows(_ conversationId: String) -> Bool {
+        committed[conversationId] != nil || (received[conversationId] ?? 0) > 0
+    }
+
+    /// Where a reconnect resumes this conversation from: `committedSeq` once the application has
+    /// committed anything, otherwise what this process received contiguously.
+    private func baselineSeq(_ conversationId: String) -> Int64 {
+        let committedPosition = committed[conversationId] ?? 0
+        return committedPosition > 0 ? committedPosition : (received[conversationId] ?? 0)
+    }
+
+    /// Where the contiguous mark currently stands: its own value, else the committed entry (an entry
+    /// of 0 included — an adoption at zero means everything from 1 is owed), else nothing. Optional
+    /// on purpose: "no record" must not read as "a record of 0".
+    private func receivedBase(_ conversationId: String) -> Int64? {
+        if let own = received[conversationId] { return own }
+        return committed[conversationId]
+    }
+
+    /// Moves the mark for one seq handed to the application. Contiguous only: a seq past a hole does
+    /// not move it — taking the maximum would step over the hole, and the next reconnect would resume
+    /// from beyond a message nobody received.
+    private func noteReceived(_ conversationId: String, seq: Int64) {
+        guard seq > 0 else { return }
+        guard let base = receivedBase(conversationId) else {
+            // First seq for a conversation this process holds no position in: the mark starts here.
+            received[conversationId] = seq
+            return
+        }
+        if seq == base + 1 {
+            received[conversationId] = seq
+        }
+    }
+
+    /// A `msg.sync` answer covered `[fromSeq, throughSeq]`. Seqs in it that did not come back are
+    /// hidden from this user, not holes, so the mark may step over them — but only when the range
+    /// starts at or below the mark's next seq; a range above a real hole leaves the mark alone.
+    private func markRangeReceived(_ conversationId: String, from fromSeq: Int64, through throughSeq: Int64) {
+        guard throughSeq > 0, throughSeq >= fromSeq, let base = receivedBase(conversationId) else { return }
+        if fromSeq <= base + 1, throughSeq > base {
+            received[conversationId] = throughSeq
+        }
     }
 
     private func emit(_ message: ImMessage) {
