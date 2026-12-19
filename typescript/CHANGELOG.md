@@ -16,6 +16,26 @@ endpoints. `1.0.0` is reserved for T0 + T1 complete on all five SDKs.
 
 Implements [`sdk/CONTRACT.md`](../CONTRACT.md) contract version `1.0`.
 
+### Changed (2026-12-20, a repair has an outcome)
+
+CONTRACT §11.1, rules C and D, with §5.6 step 9 and §5.10. `contractVersion` stays `"1.0"` until all
+five SDKs carry the whole set.
+
+- **A `conn.sync` run whose repairs did not all settle leaves `conversationCursor` where it was.**
+  Before, a failed `msg.sync` was swallowed and the run moved the cursor anyway — a conversation that
+  then went quiet was never listed again, and its hole waited for a message that might never come.
+  "Settled" is: the window answered in full, declined as oversized, or refused with a terminal code.
+- **A failed repair is retried on the same connection**, after 1 s, doubling to a 30 s base, ±20 %
+  jitter, through the conversation's queue, over `[mark + 1, max(deliveredSeq, toSeq of the failed
+  repair)]` taken when the retry runs. Only retryable codes (`1000`, `1003`, `1004`, `1005`) and
+  transport failures are retried; the retry is dropped when it settles, when the socket leaves
+  `open`, and on `disconnect()` / `logout()` — no timer is left behind.
+- **A terminal refusal settles like an oversized gap**: both cursors to the far end, commit,
+  `onConversationNeedsReload`. **`1100`–`1102` and `1201` AppDisabled** neither settle nor are
+  retried on this connection — the next run after re-authentication or re-enabling takes them over.
+- Added `ImClientOptions.timers` (`ImTimers`), injectable only so tests can drive the retry with a
+  fake clock, and `repairRetryDelay` with its three constants in the backoff exports.
+
 ### Changed (2026-12-20, one baseline for every conversation)
 
 CONTRACT §11.1, rules A, B and E (C and D follow). `contractVersion` stays `"1.0"` until all five

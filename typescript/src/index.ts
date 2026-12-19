@@ -1,6 +1,7 @@
 export {
   ImClient,
   type ImClientOptions,
+  type ImTimers,
   type ConversationReloadListener,
   type EventListener,
   type MessageListener,
@@ -62,8 +63,12 @@ export {
   BASE_DELAY_MS,
   DOUBLING_ATTEMPTS,
   MAX_DELAY_MS,
+  REPAIR_RETRY_BASE_MS,
+  REPAIR_RETRY_JITTER,
+  REPAIR_RETRY_MAX_MS,
   fullJitterCeiling,
   fullJitterDelay,
+  repairRetryDelay,
 } from './backoff.js';
 
 export { CONTRACT_VERSION, ImSdk, SDK_CLIENT_VERSION, SDK_VERSION } from './version.js';

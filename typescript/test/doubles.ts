@@ -60,6 +60,51 @@ export class BlockingCursorStore implements ImCursorStore {
   }
 }
 
+/**
+ * A fake clock for the same-connection repair retry (`ImClientOptions.timers`). Nothing fires until a
+ * test calls {@link advance}, so a failed repair in a test that does not care about the retry behaves
+ * exactly as it did before the retry existed — deterministically, rather than racing a real 1 s timer.
+ */
+export class ManualTimers {
+  now = 0;
+  private nextId = 1;
+  private readonly entries = new Map<number, { at: number; callback: () => void }>();
+
+  setTimeout(callback: () => void, ms: number): unknown {
+    const id = this.nextId++;
+    this.entries.set(id, { at: this.now + ms, callback });
+    return id;
+  }
+
+  clearTimeout(handle: unknown): void {
+    this.entries.delete(handle as number);
+  }
+
+  /** Timers still waiting — a closed client must leave none behind. */
+  get pending(): number {
+    return this.entries.size;
+  }
+
+  /** Delays of the timers still waiting, from now. */
+  get delays(): number[] {
+    return [...this.entries.values()].map((entry) => entry.at - this.now);
+  }
+
+  /** Moves the clock and fires, in time order, everything now due. */
+  advance(ms: number): void {
+    this.now += ms;
+    for (;;) {
+      let due: [number, { at: number; callback: () => void }] | undefined;
+      for (const candidate of this.entries) {
+        if (candidate[1].at <= this.now && (!due || candidate[1].at < due[1].at)) due = candidate;
+      }
+      if (!due) return;
+      this.entries.delete(due[0]);
+      due[1].callback();
+    }
+  }
+}
+
 export function clientOptions(overrides: Partial<ImClientOptions> = {}): ImClientOptions {
   return {
     endpoint: 'wss://im.test',
@@ -75,6 +120,8 @@ export function clientOptions(overrides: Partial<ImClientOptions> = {}): ImClien
     // waiting out a timer. The debounce itself is covered separately.
     cursorFlushIntervalMs: 0,
     random: () => 0,
+    // The repair retry runs on a clock only a test moves (see ManualTimers).
+    timers: new ManualTimers(),
     ...overrides,
   };
 }

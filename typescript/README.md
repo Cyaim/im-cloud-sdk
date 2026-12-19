@@ -156,7 +156,10 @@ delivering, so the application never sees a conversation jump forward and then f
 The server clamps `msg.sync` to 500 rows and reports `hasMore` on the *raw* window — a short page is
 normal — so the repair loops on `hasMore`, never on how many messages came back. `conn.sync` pages
 the same way, and `conversationCursor` only advances once a run has read every page and every
-repair it started has settled.
+repair it started has settled. A repair that fails is retried on the same socket — after 1 s,
+doubling to 30 s, ±20 % — without waiting for a reconnect; one the server refuses for good (you are
+no longer in the group, say) is skipped exactly like an oversized gap and reported through
+`onConversationNeedsReload`; one refused with `1100`–`1102` or `1201` is left for the next connect.
 
 **Swaps an expired token without reconnecting.** A request answered `1101` triggers `conn.reauth` on
 the socket that is already open, then the request is reissued once. On the flaky network where

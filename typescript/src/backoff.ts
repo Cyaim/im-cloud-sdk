@@ -63,3 +63,27 @@ export function fullJitterCeiling(attempt: number): number {
 export function fullJitterDelay(attempt: number, random: () => number = Math.random): number {
   return random() * fullJitterCeiling(attempt);
 }
+
+/**
+ * Same-connection gap-repair retry (CONTRACT §5.10) — a different schedule from the reconnect one
+ * above, on purpose: the reconnect spreads a whole fleet across a node coming back up, while this
+ * retries one conversation's `msg.sync` on a socket that is still open. 1 s, doubling, base pinned at
+ * 30 s, ±20 % jitter around the base.
+ *
+ * 同连接补洞重试（契约 §5.10）：1 秒起、每次翻倍、基数封顶 30 秒、围绕基数 ±20% 抖动——与重连的全抖动不是一套。
+ */
+export const REPAIR_RETRY_BASE_MS = 1_000;
+
+/** The base never doubles past this; jitter is applied around it, so a draw can reach 36 s. */
+export const REPAIR_RETRY_MAX_MS = 30_000;
+
+/** ±20 %: a draw is uniform in `base × [0.8, 1.2]`. */
+export const REPAIR_RETRY_JITTER = 0.2;
+
+/** Delay before the 1-based `attempt`-th retry of a failed repair. */
+export function repairRetryDelay(attempt: number, random: () => number = Math.random): number {
+  // Exponent clamped before it is used, so a conversation that fails for an hour cannot overflow it.
+  const doublings = Math.min(Math.max(attempt - 1, 0), 5);
+  const base = Math.min(REPAIR_RETRY_MAX_MS, REPAIR_RETRY_BASE_MS * 2 ** doublings);
+  return base * (1 - REPAIR_RETRY_JITTER + 2 * REPAIR_RETRY_JITTER * random());
+}
