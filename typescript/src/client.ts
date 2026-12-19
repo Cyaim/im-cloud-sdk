@@ -735,7 +735,10 @@ export class ImClient {
         return;
       }
 
-      this.cursors.markRangeReceived(conversationId, cursor, next - 1);
+      // Only a page that returned something says how far it read. An all-hidden page falls back to
+      // `page.maxSeq`, which is the conversation's maximum — not how far this page scanned — so it
+      // may not move the received mark; at worst the next reconnect repairs that stretch once more.
+      if (highest > 0) this.cursors.markRangeReceived(conversationId, cursor, highest);
       cursor = next;
     }
   }

@@ -181,6 +181,40 @@ describe('a conversation that is never committed', () => {
     assert.deepEqual(delivered.map((m) => m.seq), [1, 2, 3, 4]);
   });
 
+  it('does not move the mark past a page that returned nothing but said hasMore', async () => {
+    // An all-hidden page falls back to `page.maxSeq` for its next cursor, and that is the
+    // conversation's maximum, not how far the page scanned. Moving the mark to it would step over
+    // seqs nobody has read; leaving it costs one more repair on the next reconnect.
+    const { client, delivered } = await openClient();
+    let socket = FakeSocket.latest;
+
+    socket.push('evt.message', message('c1', 1));
+    socket.push('evt.message', message('c1', 2));
+    await until(() => delivered.length === 2);
+
+    socket = await reconnect();
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 10, updatedAt: 1767225600000 }],
+      gapsFrom: {},
+      hasMore: false,
+    });
+    await until(() => socket.requestsTo('msg.sync').length > 0);
+    const repair = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(repair.body.fromSeq, 3);
+    socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: [], maxSeq: 10, hasMore: true });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    socket = await reconnect();
+    assert.equal(client.deliveredSeq('c1'), 2, 'the mark stayed below what was never read');
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 10, updatedAt: 1767225600000 }],
+      gapsFrom: {},
+      hasMore: false,
+    });
+    await until(() => socket.requestsTo('msg.sync').length > 0);
+    assert.equal(socket.requestsTo('msg.sync')[0]!.body.fromSeq, 3);
+  });
+
   it('resumes from a skipped-to position, not from before the declined range', async () => {
     const { client, delivered, reloads } = await openClient({ maxAutoRepairSeq: 10 });
     let socket = FakeSocket.latest;

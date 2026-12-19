@@ -516,6 +516,13 @@ Invariants, all five languages:
    (not first sight, §5.5), and because the server only reports `gapsFrom` for a `convSeqs`
    position above zero, the SDK computes its repair range itself: from that mark + 1 to `maxSeq`.
    Otherwise a reconnect adopts the server's `maxSeq` and drops what landed while the socket was down.
+   **Never collapse "no record" and "a record of 0" into one default of 0** — neither for the
+   received mark nor for the snapshot entry it falls back to. With no record, the first seq received
+   starts the mark; with a record of 0 (a conversation adopted while empty), only seq 1 can advance
+   it. Reading both as 0 (`getOrDefault(id, 0)`, `dict[id] ?? 0`) makes a first seq of 3 the start of
+   an adopted-at-0 conversation, and 1 and 2 are lost for good.
+   The mark only moves contiguously, or across a `msg.sync` window the server answered in full (seqs
+   hidden from this user are not holes); a page with `hasMore` that returned nothing does not move it.
 3. `convSeqs` is built from `committedSeq`, never from `deliveredSeq`. `docs/SPEC-02-protocol.md`
    §3.3 already says this in one line — "`convSeqs` 报的是已落库的 seq，不是收到过的 seq" — and four
    SDKs report the wrong one.
@@ -583,7 +590,8 @@ nothing to store.
 
 ### 5.5 Adoption, and the write that must not be debounced
 
-First sight of a conversation — no entry in the loaded snapshot — the SDK adopts the server's
+First sight of a conversation — no entry in the loaded snapshot **and** no seq of it received by
+this process (§5.2(2)) — the SDK adopts the server's
 `maxSeq` as both `deliveredSeq` and `committedSeq`, rather than replaying that conversation's whole
 history into a UI that has never shown it.
 
@@ -606,12 +614,16 @@ allowed to be lossy and the other is not.
 
 On every connect and reconnect, after the reset in §5.2(2):
 
-1. Apply §5.2(2) — `deliveredSeq := committedSeq`.
+1. Apply §5.2(2) — `deliveredSeq := committedSeq`. Exception: a conversation with
+   `committedSeq <= 0` resets to this process's contiguous received mark instead.
 2. Issue `conn.sync` with `convSeqs` from `committedSeq`, `conversationCursor` from the snapshot,
    `limit` 200 (server clamps to 1…500; anything outside becomes 200).
-3. For each returned `ConversationView`: if the snapshot has no entry, adopt (§5.5). Track the
-   maximum `updatedAt` seen **across the whole run**.
-4. For each `gapsFrom[conversationId] = fromSeq`: `toSeq` is that conversation's `maxSeq` **from
+3. For each returned `ConversationView`: if it is not known (§5.5 — no snapshot entry and nothing
+   received by this process), adopt. If it is known but `committedSeq <= 0`, record a self-computed
+   range starting at `fromSeq = contiguous received mark + 1`, only when `maxSeq >= fromSeq` — the
+   server will not report a gap for it. Track the maximum `updatedAt` seen **across the whole run**.
+4. Merge the self-computed ranges with `gapsFrom[conversationId] = fromSeq`; for the same
+   conversation the self-computed `fromSeq` wins. `toSeq` is that conversation's `maxSeq` **from
    the same response page**. Skip if `toSeq - fromSeq + 1 <= 0`.
 5. If `toSeq - fromSeq + 1 > maxAutoRepairSeq` (default **500**, configurable): do **not** backfill.
    Set both cursors to `toSeq`, commit, and raise `conversationNeedsReload(conversationId)`.
