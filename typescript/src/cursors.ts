@@ -328,6 +328,16 @@ export interface ImCursorsOptions {
 export class ImCursors {
   private readonly delivered = new Map<string, number>();
   private readonly committed = new Map<string, number>();
+  /**
+   * What this process has received, per conversation, as a **contiguous** high-water mark. Memory
+   * only: never written to the store, never reported in `convSeqs`, and — unlike `delivered` — never
+   * cleared by {@link resetDeliveredToCommitted}. It is the baseline for a conversation the
+   * application has been shown but has never committed (see {@link knows}).
+   *
+   * 本进程已收到的连续高水位：只在内存、不写存储、不进 convSeqs，也不被重连的重置清掉。
+   * 它是「收到过但从未提交」的会话在重连时的基线。
+   */
+  private readonly received = new Map<string, number>();
   private conversationCursorValue = 0;
 
   private readonly flushIntervalMs: number;
@@ -397,17 +407,40 @@ export class ImCursors {
   }
 
   /**
-   * Whether the loaded snapshot has an entry for this conversation — the exact question the
-   * adoption branch asks (CONTRACT §5.5).
+   * Highest seq this process has received **without a hole below it** (since the first one it
+   * received, or since the committed / adopted / skipped-to position). Memory only. Not reset on
+   * reconnect. Zero when this process has received nothing contiguous for the conversation.
+   */
+  receivedSeq(conversationId: string): number {
+    return this.received.get(conversationId) ?? 0;
+  }
+
+  /**
+   * The position a reconnect resumes this conversation from: `committedSeq` once the application
+   * has committed anything, otherwise what this process received contiguously (CONTRACT §5.2).
+   */
+  baselineSeq(conversationId: string): number {
+    const committed = this.committedSeq(conversationId);
+    return committed > 0 ? committed : this.receivedSeq(conversationId);
+  }
+
+  /**
+   * Whether this conversation is *not* first sight — the exact question the adoption branch asks
+   * (CONTRACT §5.5): the loaded snapshot has an entry for it, **or** this process has received
+   * something in it.
    *
-   * Deliberately committed-only. Answering it from `deliveredSeq` would mean a conversation the
-   * application has been shown but has never committed is treated as known, so it is never
-   * adopted, its `convSeqs` entry stays absent, and it lands in the one state this whole file
-   * exists to prevent: a conversation with no cursor anywhere and a server that therefore reports
-   * no gap for it.
+   * The second half is what keeps a conversation the application has been shown but has never
+   * committed from being adopted on reconnect. Adopting it there takes the server's newest `maxSeq`
+   * and silently drops everything that landed while the socket was down — measured on a rolling
+   * gateway restart as 151 sent / 150 received, seq 76 missing for good.
+   *
+   * Being known is only half of it: such a conversation has no `convSeqs` entry (or a zero one), and
+   * `ConnController.Sync` only reports a gap for a conversation the client claims a position above
+   * zero in — so the resume run computes that conversation's repair range itself, from
+   * {@link baselineSeq}. Without that it would be neither adopted nor repaired.
    */
   knows(conversationId: string): boolean {
-    return this.committed.has(conversationId);
+    return this.committed.has(conversationId) || this.receivedSeq(conversationId) > 0;
   }
 
   /** A copy, safe to hand to the application, stamped with whose cursors these are. */
@@ -495,11 +528,21 @@ export class ImCursors {
    * Without it the repaired messages are dropped as duplicates by the very cursor that was too far
    * ahead: the server redelivers from the committed position, the client compares against a
    * delivered position beyond it, and the redelivery it just asked for is thrown away.
+   *
+   * A conversation the application has never committed (no snapshot entry, or a zero one) resets to
+   * {@link receivedSeq} instead: it has no committed position to go back to, and going back to zero
+   * would let the first live message after the reconnect skip gap detection altogether. Conversations
+   * that have committed keep the at-least-once redelivery of everything past `committedSeq`.
    */
   resetDeliveredToCommitted(): void {
     this.delivered.clear();
     for (const [conversationId, seq] of this.committed) {
       this.delivered.set(conversationId, seq);
+    }
+    for (const [conversationId, seq] of this.received) {
+      if (this.committedSeq(conversationId) <= 0 && seq > 0) {
+        this.delivered.set(conversationId, seq);
+      }
     }
   }
 
@@ -508,6 +551,47 @@ export class ImCursors {
     if (seq <= 0) return;
     if (seq > this.deliveredSeq(conversationId)) {
       this.delivered.set(conversationId, seq);
+    }
+    this.noteReceived(conversationId, seq);
+  }
+
+  /**
+   * A `msg.sync` answer covered `[fromSeq, throughSeq]` completely. Seqs inside it that did not come
+   * back (hidden from this user, deleted) are not holes, so the contiguous mark may step over them —
+   * but only if the range starts at or below the mark's next seq; a range above a real hole leaves
+   * the mark where it is.
+   */
+  markRangeReceived(conversationId: string, fromSeq: number, throughSeq: number): void {
+    if (throughSeq <= 0 || throughSeq < fromSeq) return;
+    const base = this.receivedBase(conversationId);
+    if (base === undefined) return;
+    if (fromSeq <= base + 1 && throughSeq > base) {
+      this.received.set(conversationId, throughSeq);
+    }
+  }
+
+  /**
+   * Where the contiguous mark currently stands: its own value, else the committed position (an entry
+   * of zero included — an adoption at zero means "everything from 1 is owed"), else nothing.
+   */
+  private receivedBase(conversationId: string): number | undefined {
+    const own = this.received.get(conversationId);
+    if (own !== undefined) return own;
+    return this.committed.get(conversationId);
+  }
+
+  private noteReceived(conversationId: string, seq: number): void {
+    const base = this.receivedBase(conversationId);
+    if (base === undefined) {
+      // First seq this process has for a conversation it holds no position in: that is where the
+      // mark starts. Whatever came before it was never shown here, exactly as with an adoption.
+      this.received.set(conversationId, seq);
+      return;
+    }
+    // Contiguous only. A seq past a hole does not move the mark — taking the maximum would step
+    // over the hole, and the next reconnect would resume from beyond a message nobody received.
+    if (seq > base && seq <= base + 1) {
+      this.received.set(conversationId, seq);
     }
   }
 
@@ -543,6 +627,8 @@ export class ImCursors {
     const seq = Math.max(0, maxSeq);
     this.committed.set(conversationId, seq);
     this.delivered.set(conversationId, seq);
+    // Everything up to the adopted position counts as received: it is the contiguous base from here.
+    this.received.set(conversationId, Math.max(seq, this.receivedSeq(conversationId)));
     this.dirty = true;
     await this.flush();
   }
@@ -559,6 +645,8 @@ export class ImCursors {
     if (seq <= 0) return;
 
     this.delivered.set(conversationId, Math.max(seq, this.deliveredSeq(conversationId)));
+    // A declined range is handed to the application as "reload", not as a hole to resume from.
+    this.received.set(conversationId, Math.max(seq, this.receivedSeq(conversationId)));
     if (seq > this.committedSeq(conversationId)) {
       this.committed.set(conversationId, seq);
       this.schedule();

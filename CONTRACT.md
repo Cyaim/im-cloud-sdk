@@ -510,6 +510,12 @@ Invariants, all five languages:
    `deliveredSeq := committedSeq` for every conversation. This is the reset that makes redelivery
    actually reach the application; without it the repaired messages are dropped as duplicates by
    the very cursor that was too far ahead.
+   A conversation that has **never been committed** (no snapshot entry, or a zero one) uses as its
+   baseline the highest seq this process has received **contiguously** — an in-memory mark that is
+   never persisted, never reported in `convSeqs`, and not cleared by this reset. It counts as known
+   (not first sight, §5.5), and because the server only reports `gapsFrom` for a `convSeqs`
+   position above zero, the SDK computes its repair range itself: from that mark + 1 to `maxSeq`.
+   Otherwise a reconnect adopts the server's `maxSeq` and drops what landed while the socket was down.
 3. `convSeqs` is built from `committedSeq`, never from `deliveredSeq`. `docs/SPEC-02-protocol.md`
    §3.3 already says this in one line — "`convSeqs` 报的是已落库的 seq，不是收到过的 seq" — and four
    SDKs report the wrong one.

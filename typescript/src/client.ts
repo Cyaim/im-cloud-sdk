@@ -455,7 +455,10 @@ export class ImClient {
     this.cursors.commit(conversationId, asLong(seq));
   }
 
-  /** Highest seq handed to this process. Memory only; resets to `committedSeq` on every connect. */
+  /**
+   * Highest seq handed to this process. Memory only; resets to `committedSeq` on every connect — or,
+   * for a conversation never committed, to what this process received contiguously (CONTRACT §5.2).
+   */
   deliveredSeq(conversationId: string): number {
     return this.cursors.deliveredSeq(conversationId);
   }
@@ -717,7 +720,12 @@ export class ImClient {
       // `hasMore` is computed on the raw window before per-user hidden messages are filtered out,
       // so `messages` can be shorter than `limit` — even empty — while the range is not finished.
       // Loop on `hasMore`, never on `messages.length` (CONTRACT §5.9).
-      if (!page.hasMore) return;
+      if (!page.hasMore) {
+        // The server answered the whole window: seqs in it that did not come back are hidden from
+        // this user, not missing, so the contiguous received mark may step over them.
+        this.cursors.markRangeReceived(conversationId, cursor, toSeq);
+        return;
+      }
 
       const next = (highest > 0 ? highest : asLong(page.maxSeq)) + 1;
       if (next <= cursor) {
@@ -727,6 +735,7 @@ export class ImClient {
         return;
       }
 
+      this.cursors.markRangeReceived(conversationId, cursor, next - 1);
       cursor = next;
     }
   }
@@ -796,27 +805,40 @@ export class ImClient {
 
         const maxSeqs = new Map<string, number>();
         const adoptions: Promise<void>[] = [];
+        const repairs = new Map<string, number>();
 
         for (const conversation of result.conversations ?? []) {
+          const conversationId = conversation.conversationId;
           const maxSeq = asLong(conversation.maxSeq);
-          maxSeqs.set(conversation.conversationId, maxSeq);
+          maxSeqs.set(conversationId, maxSeq);
           maxUpdatedAt = Math.max(maxUpdatedAt, asLong(conversation.updatedAt));
 
           // First sight: adopt rather than replaying a whole history into a UI that has never
           // shown it. Adoption is a commit, and its write is flushed before the next page is
           // requested — a lost adoption write recreates the original bug on the next cold start.
-          if (!this.cursors.knows(conversation.conversationId)) {
-            adoptions.push(this.cursors.adopt(conversation.conversationId, maxSeq));
+          if (!this.cursors.knows(conversationId)) {
+            adoptions.push(this.cursors.adopt(conversationId, maxSeq));
+          } else if (this.cursors.committedSeq(conversationId) <= 0) {
+            // Known, but never committed. `ConnController.Sync` only reports a gap for a
+            // conversation whose `convSeqs` position is above zero, so for this one no `gapsFrom`
+            // entry will ever come: the range is ours to compute, from what this process received
+            // contiguously. Leaving it to the server is "neither adopted nor repaired".
+            const from = this.cursors.baselineSeq(conversationId) + 1;
+            if (maxSeq >= from) repairs.set(conversationId, from);
           }
         }
 
         await Promise.all(adoptions);
 
-        // The server already worked out which conversations we are behind on, so a cold device does
-        // not have to diff the whole list itself.
+        // For everything that has committed, the server already worked out which conversations we
+        // are behind on, so a cold device does not have to diff the whole list itself.
         for (const [conversationId, from] of Object.entries(result.gapsFrom ?? {})) {
+          if (!repairs.has(conversationId)) repairs.set(conversationId, asLong(from));
+        }
+
+        for (const [conversationId, from] of repairs) {
           const toSeq = maxSeqs.get(conversationId) ?? 0;
-          await this.enqueue(conversationId, () => this.repairRange(conversationId, asLong(from), toSeq));
+          await this.enqueue(conversationId, () => this.repairRange(conversationId, from, toSeq));
         }
 
         if (!result.hasMore) {
