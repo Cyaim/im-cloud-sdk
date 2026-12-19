@@ -126,7 +126,7 @@ diverged, identically, for as long as the SDKs existed.
   app was away; a committed conversation's failed repair waited for the next reconnect; and a failed
   repair during a resume still moved `conversationCursor`, so a quiet conversation was never listed
   again. One baseline for every conversation, live first sight as a flushed adoption, repairs that
-  must settle, a same-connection retry, and commits that cannot cross a hole. Pinned by §10 K1–K9.
+  must settle, a same-connection retry, and commits that cannot cross a hole. Pinned by §10 K1–K10.
 - **The absent push registration path (§6).** `push.register` existed in **zero** SDKs, which meant
   the offline push the server had already finished was unreachable from any official client.
 - **Nine cross-SDK divergences** found by a parity gate, two of them correctness bugs: an account
@@ -508,7 +508,8 @@ Every SDK keeps, per conversation:
 
 - **`deliveredSeq`** — highest seq handed to the application in this process. In memory only.
   Used for gap detection and duplicate suppression.
-- **`committedSeq`** — highest seq the application has told the SDK it has durably stored. Written
+- **`committedSeq`** — highest seq the application has told the SDK it has durably stored, or the
+  SDK's own adoption value (§5.5, both kinds), and never above the mark (invariant 4). Written
   through to the cursor store. **This is the value reported in `convSeqs`.**
 
 Invariants, all five languages:
@@ -539,9 +540,11 @@ Invariants, all five languages:
    conversation**: the live path can push `deliveredSeq` past a hole whose own repair failed, and a
    window judged against it would drop the hole as "already seen" and then step over it. Every
    returned seq above the mark is handed over (those above the hole a second time — at-least-once).
-   The mark moves only contiguously or across a window answered in full; a page with `hasMore` that
-   returned nothing does not move it; a seq a window **returned but did not hand over** is never
-   stepped over.
+   The mark moves only contiguously or across a window answered in full **that starts at or below
+   `mark + 1`**; a window that starts above it leaves the mark where it is (stepping it over a
+   lower, still-open hole would let a commit cross that hole — invariant 4); a page with `hasMore`
+   that returned nothing does not move it; a seq a window **returned but did not hand over** is
+   never stepped over.
 3. `convSeqs` is built from `committedSeq`, never from `deliveredSeq`. `docs/SPEC-02-protocol.md`
    §3.3 already says this in one line — "`convSeqs` 报的是已落库的 seq，不是收到过的 seq" — and four
    SDKs report the wrong one.
@@ -646,7 +649,10 @@ and nothing received by this process, whose first message arrives on `evt.messag
 acknowledgement of the user's own send), is adopted at `max(seq − 1, 0)`: that value is written as
 `committedSeq` and **flushed before the message is handed over** — the same non-debounced write as
 the adoption above. Without the entry the next cold start adopts a newer `maxSeq` and drops what
-landed while the process was away. Not done while the store is unusable (§5.8).
+landed while the process was away. Not done while the store is unusable (§5.8). After the
+acknowledgement of the user's own send, `deliveredSeq := max(deliveredSeq, seq)` and the seq counts
+toward the mark like a received one — the mark still moves only contiguously (§5.2(2)); the send is
+not committed until the application commits it.
 
 ### 5.6 The `conn.sync` run
 
@@ -676,11 +682,14 @@ On every connect and reconnect, after the reset in §5.2(2):
    the run started has settled** (step 9), commit `conversationCursor` to the maximum `updatedAt`
    seen across all pages.
 9. A repair **settles** when the server answered its window in full, when step 5 declined it, or
-   when the server refused it with a non-retryable code (§7.3) — handled exactly as step 5: both
-   cursors and the mark to `toSeq`, commit, raise `conversationNeedsReload`. (Otherwise one
-   conversation the user was removed from would hold `conversationCursor` back for ever.) A repair
-   that failed any other way has not settled: the run leaves `conversationCursor` where it was, so
-   the next `conn.sync` lists the conversation again. Re-reading a page costs nothing; advancing past
+   when the server refused it with a **terminal** code — one that is neither `isRetryable` nor
+   `requiresReauth` (§7.3) — handled exactly as step 5: both cursors and the mark to `toSeq`,
+   commit, raise `conversationNeedsReload`. (Otherwise one conversation the user was removed from
+   would hold `conversationCursor` back for ever.) A repair that failed any other way has not
+   settled: the run leaves `conversationCursor` where it was, so the next `conn.sync` lists the
+   conversation again. A `requiresReauth` refusal (`1100`–`1102`) in particular neither settles nor
+   is retried on the same connection (§5.10): skipping messages for good over an error that a fresh
+   token cures would be the wrong trade; the run after re-authentication takes it over. Re-reading a page costs nothing; advancing past
    an unrepaired conversation means the server never lists it again while it stays quiet.
 
 Steps 7 and 8 are missing from all five SDKs today, and each is its own silent loss:
@@ -768,12 +777,17 @@ While a repair for a conversation is in flight, later live messages for that con
 held and delivered after it, in seq order. Do not run two repairs for one conversation concurrently.
 
 **A failed repair is retried on the same connection.** While the socket stays open the SDK retries
-`[mark + 1, deliveredSeq]` after 1 s, doubling to a ceiling of 30 s, ±20 % jitter, through the
-conversation's own queue (so never concurrently with another repair of it). This applies to a
-failure that has not settled in the sense of §5.6 step 9 — a non-retryable refusal settles and is
-not retried. The retry is dropped when it settles, when the socket closes (the next run takes over —
-§5.6 step 9 guarantees the conversation is listed) or on logout. This is the SDK's own repair, not a
-business call, so §7.3's "never auto-retry" does not forbid it.
+`[mark + 1, max(deliveredSeq, toSeq of the failed repair)]` — both taken when the retry runs, so a
+live message that pushed `deliveredSeq` higher meanwhile widens it — after 1 s, doubling to a
+ceiling of 30 s, ±20 % jitter, through the conversation's own queue (so never concurrently with
+another repair of it). The `toSeq` term is what makes this reach a repair that failed during a
+`conn.sync` run: there `deliveredSeq` has just been reset to the baseline, which is the mark, and
+the hole lies entirely above it. **This schedule, not §7.3's, governs repair retries.** Only a
+failure that is `isRetryable` (§7.3) or a transport failure / timeout is retried; the outcomes are
+three, as in §5.6 step 9 — a terminal refusal settles and is not retried, a `requiresReauth`
+refusal neither settles nor is retried here. The retry is dropped when it settles, when the socket
+closes (the next run takes over — §5.6 step 9 guarantees the conversation is listed) or on logout.
+This is the SDK's own repair, not a business call, so §7.3's "never auto-retry" does not forbid it.
 
 ---
 
@@ -1402,13 +1416,19 @@ positive seqs; the mock gateway's `maxSeq` is stated per case.
   the messages above the hole have been handed over → without reconnecting, a fake clock advanced
   by 1 s retries, the retry succeeds, and the hole is handed over exactly once.
 - **K7** `commitNeverCrossesAHole` — while K6's hole is still open the application commits a seq
-  above it → the stored `committedSeq` does not pass the mark; it lands only after the hole is
-  repaired.
-- **K8** `nonRetryableRefusalSettlesLikeOversized` — the server refuses a repair with a
-  non-retryable code → `conversationNeedsReload` once, both cursors at `toSeq`,
-  `conversationCursor` advances as normal.
+  above it → the stored `committedSeq` does not pass the mark: until the hole is repaired the store
+  keeps the value it held before that commit (no step-by-step clamp to the mark); the requested
+  commit lands only after the hole is repaired.
+- **K8** `terminalRefusalSettlesLikeOversized` — the server refuses a repair with a terminal code
+  (neither `isRetryable` nor `requiresReauth`) → `conversationNeedsReload` once, both cursors at
+  `toSeq`, `conversationCursor` advances as normal. Counter-case in the same test: refused with
+  `1101` → neither cursor nor `conversationCursor` moves, and no `conversationNeedsReload` is raised.
 - **K9** `adoptedAtZeroFirstLiveSeqThreeRepairsFirst` — a conversation adopted at 0 whose first live
   message is seq 3 → 1 and 2 are repaired and handed over before 3.
+- **K10** `failedResumeRepairRetriesOnSameConnection` — a repair started by a `conn.sync` run fails
+  (retryable) → without reconnecting, a fake clock advanced by 1 s retries `[mark + 1, toSeq]`, the
+  retry succeeds and the messages are handed over; `conversationCursor` still stays for the next
+  run (K5).
 
 **Push (§6)**
 
@@ -1453,15 +1473,17 @@ endpoint is written, by the person who knows, not months later by whoever picks 
 
 - **2026-12-20 — one baseline for every conversation; repairs that settle; commits that do not
   cross a hole.** §5.2(2) and (4), §5.4, §5.5 (live first sight), §5.6 steps 1, 3, 5, 8, 9, §5.7,
-  §5.10 (same-connection retry), §7.4 (`1004`), §10 case 7 and K1–K9. Five rules, all five SDKs:
+  §5.10 (same-connection retry), §7.4 (`1004`), §10 case 7 and K1–K10. Five rules, all five SDKs:
   **A** `deliveredSeq := max(committedSeq, mark)` on every reconnect and the repair range computed
   from it, duplicates judged against the mark — for every conversation, not only uncommitted ones;
   **B** live first sight adopts at `seq − 1`, flushed before handover; **C** a run moves
   `conversationCursor` only when every repair it started settled; **D** a failed repair is retried
   on the same connection; **E** `committedSeq` never passes the mark. Behaviour visible to
   integrators: within one process a reconnect no longer redelivers what was handed over but not
-  committed (a cold start still does). Closes six defects still open after the 2026-12-19 fix: duplicate
-  delivery on every reconnect for an app that never commits; Unity repairing the whole history on
-  every reconnect; Swift's `seq − 1` floor redelivering; a live-first-seen conversation existing
-  only in memory; a committed conversation's failed repair waiting for the next reconnect;
-  `conversationCursor` advancing past a failed repair.
+  committed (a cold start still does). Closes six defects still open after the 2026-12-19 fix:
+  duplicate delivery on every reconnect for an app that never commits; Unity repairing the whole
+  history on every reconnect; Swift's `seq − 1` floor redelivering; a live-first-seen conversation
+  existing only in memory; a committed conversation's failed repair waiting for the next reconnect;
+  `conversationCursor` advancing past a failed repair. `contractVersion` moves from `"1.0"` to
+  `"1.1"` in one change, once all five SDKs implement these rules — not before, and not one SDK at a
+  time.
