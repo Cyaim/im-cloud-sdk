@@ -266,6 +266,111 @@ describe('a conversation that is never committed', () => {
     assert.equal(delivered.length, 13);
   });
 
+  it('with no received mark, repairs an adopted-at-zero conversation against a floor of 0', async () => {
+    // The snapshot holds {c1: 0}; this process first receives 5, so there is no received mark (only
+    // seq 1 could start one). The reconnect resets deliveredSeq to 0, and at 0 the live path does no
+    // gap detection, so 13 arriving while conn.sync is pending pushes it to 13. Judging the resume's
+    // repair of 1..12 by deliveredSeq would drop all of it, and the window's full answer would then
+    // move the mark to 12 — 1..4 and 6..12 lost for good.
+    const store = new RecordingCursorStore({ convSeqs: { c1: 0 }, conversationCursor: 0 });
+    const { client, delivered } = await openClient({ cursorStore: store });
+    let socket = FakeSocket.latest;
+
+    socket.push('evt.message', message('c1', 5));
+    await until(() => delivered.length === 1);
+
+    socket = await reconnect();
+    socket.push('evt.message', message('c1', 13));
+    await until(() => delivered.length === 2);
+    assert.equal(socket.requestsTo('msg.sync').length, 0, 'at deliveredSeq 0 there is no live gap check');
+
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 12, updatedAt: 1767225600000 }],
+      gapsFrom: {},
+      hasMore: false,
+    });
+    await until(() => socket.requestsTo('msg.sync').length > 0);
+    let repair = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(repair.body.fromSeq, 1);
+    assert.equal(repair.body.toSeq, 12);
+    const window: Record<string, unknown>[] = [];
+    for (let seq = 1; seq <= 12; seq++) window.push(message('c1', seq));
+    socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: window, maxSeq: 12, hasMore: false });
+    await until(() => delivered.length === 14);
+    assert.deepEqual(delivered.map((m) => m.seq), [5, 13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+    // 13 arrived above the mark (12), so the next reconnect owes it once more — bounded
+    // at-least-once — and nothing below it.
+    socket = await reconnect();
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 13, updatedAt: 1767225600001 }],
+      gapsFrom: {},
+      hasMore: false,
+    });
+    await until(() => socket.requestsTo('msg.sync').length > 0);
+    repair = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(repair.body.fromSeq, 13);
+    assert.equal(repair.body.toSeq, 13);
+    socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: [message('c1', 13)], maxSeq: 13, hasMore: false });
+    await until(() => delivered.length === 15);
+
+    // After that, nothing is owed at all.
+    socket = await reconnect();
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 13, updatedAt: 1767225600001 }],
+      gapsFrom: {},
+      hasMore: false,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(socket.requestsTo('msg.sync').length, 0);
+    assert.deepEqual(delivered.map((m) => m.seq), [5, 13, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert.equal(client.committedSeq('c1'), 0);
+  });
+
+  it('keeps the committed conversation repair judging duplicates by deliveredSeq', async () => {
+    // The same live-hole sequence on a conversation that HAS committed (3). Its duplicate test is
+    // unchanged: the resume repair of 4..12 hands over only what is above deliveredSeq (12), so
+    // 4..11 wait for the next reconnect — which resets to committedSeq and gets them from gapsFrom.
+    const store = new RecordingCursorStore({ convSeqs: { c1: 3 }, conversationCursor: 0 });
+    const { delivered } = await openClient({ cursorStore: store });
+
+    let socket = await reconnect();
+    socket.push('evt.message', message('c1', 12));
+    await until(() => socket.requestsTo('msg.sync').length > 0);
+    const live = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(live.body.fromSeq, 4);
+    socket.reply(live.id, 'msg.sync', null, 1000);
+    await until(() => delivered.length === 1);
+
+    const window: Record<string, unknown>[] = [];
+    for (let seq = 4; seq <= 12; seq++) window.push(message('c1', seq));
+
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 12, updatedAt: 1767225600000 }],
+      gapsFrom: { c1: 4 },
+      hasMore: false,
+    });
+    await until(() => socket.requestsTo('msg.sync').length > 1);
+    let repair = socket.requestsTo('msg.sync')[1]!;
+    assert.equal(repair.body.fromSeq, 4);
+    socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: window, maxSeq: 12, hasMore: false });
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.deepEqual(delivered.map((m) => m.seq), [12], 'committed semantics: judged by deliveredSeq');
+
+    socket = await reconnect();
+    socket.replyLatest('conn.sync', {
+      conversations: [{ conversationId: 'c1', maxSeq: 12, updatedAt: 1767225600000 }],
+      gapsFrom: { c1: 4 },
+      hasMore: false,
+    });
+    await until(() => socket.requestsTo('msg.sync').length > 0);
+    repair = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(repair.body.fromSeq, 4);
+    socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: window, maxSeq: 12, hasMore: false });
+    await until(() => delivered.length === 10);
+    assert.deepEqual(delivered.map((m) => m.seq), [12, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  });
+
   it('steps the mark over a seq hidden from this user, so reconnects stop repairing it', async () => {
     // 3 is hidden: the live repair of 3 comes back empty with hasMore false. Without stepping the mark
     // over it, every later reconnect would resume from 3 and replay everything after it.
