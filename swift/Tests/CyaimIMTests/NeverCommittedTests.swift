@@ -374,6 +374,57 @@ struct NeverCommittedTests {
         await client.disconnect()
     }
 
+    @Test("a snapshot entry of 0 with no received mark hands over every repaired seq")
+    func zeroEntryWithoutAMarkHandsEverythingOver() async throws {
+        // The Dart review's lost-message path: the snapshot holds 0 (adopted while empty by an
+        // earlier process), the first live seq here is 5, so there is no received mark at all. After
+        // a reconnect a live 13 arrives while `conn.sync` is unanswered, and the self-computed repair
+        // of 1…12 must hand over every seq — judging against `delivered` alone would keep only 5 and
+        // 13 and then step the mark over the rest. The entry of 0 also means no `seq - 1` floor is
+        // written for 5, so 1…4 are not skipped either.
+        let server = OneConversationServer("c1")
+        let store = RecordingCursorStore(convSeqs: ["c1": 0])
+        let gateway = MockGateway(responder: server.responder)
+        let client = ImClient(options: makeOptions(
+            connector: gateway,
+            requestTimeout: .seconds(30),
+            cursorStore: store.store
+        ))
+        let messages = Collector(client.messages())
+
+        let first = try await Self.open(client, gateway)
+        server.land(through: 5)
+        Self.push(first, "c1", [5])
+        _ = await waitUntil("5") { messages.count == 1 }
+        #expect(await client.committedSeq(in: "c1") == 0, "an entry of 0 gets no first-sight floor")
+        #expect(await client.receivedSeq(in: "c1") == 0, "no mark: 5 is not the start of an adopted-at-0 run")
+
+        server.holdResume(number: 2)
+        server.land(through: 13)
+        let second = try await Self.reconnect(gateway)
+        Self.push(second, "c1", [13])
+        await settle()
+        server.releaseHeldResume(on: second)
+
+        _ = await waitUntil("1 through 13") {
+            Set(messages.items.map(\.seq)).isSuperset(of: Set(Int64(1) ... 13))
+        }
+        await settle()
+
+        let repair = try #require(second.requests(for: "msg.sync").first)
+        #expect(repair["fromSeq"]?.intValue == 1)
+        #expect(repair["toSeq"]?.intValue == 13)
+        #expect(messages.items.map(\.seq) == [5] + Array(Int64(1) ... 13))
+        #expect(await client.receivedSeq(in: "c1") == 13)
+
+        // Nothing is owed afterwards.
+        let third = try await Self.reconnect(gateway)
+        await settle()
+        #expect(third.requests(for: "msg.sync").isEmpty)
+
+        await client.disconnect()
+    }
+
     // MARK: - The mark itself
 
     @Test("the received mark starts at the first seq, moves contiguously, and is never written")
