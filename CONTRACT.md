@@ -654,6 +654,17 @@ acknowledgement of the user's own send, `deliveredSeq := max(deliveredSeq, seq)`
 toward the mark like a received one — the mark still moves only contiguously (§5.2(2)); the send is
 not committed until the application commits it.
 
+**An acknowledgement above a hole repairs the hole first, then advances.** When the acknowledged seq
+of a known conversation is above `deliveredSeq + 1` — other people's messages landed between what
+this process has and the user's own send — the SDK repairs `[deliveredSeq + 1, seq − 1]` exactly as
+§5.7 does for a live gap (same implementation, through the conversation's own queue, so never
+concurrently with another repair of it, and the repaired messages are handed over), and only after
+that moves `deliveredSeq` to the acknowledged seq. Advancing first and leaving the hole to the next
+reconnect is not allowed: it makes the very next live message look contiguous, so nothing on this
+connection asks for the hole, and the application sees its own message with no sign of the ones
+before it. (2026-12-20: Kotlin and Unity repaired first; TypeScript, Dart and Swift advanced and
+waited for a reconnect. All five repair first.)
+
 ### 5.6 The `conn.sync` run
 
 On every connect and reconnect, after the reset in §5.2(2):
@@ -689,7 +700,11 @@ On every connect and reconnect, after the reset in §5.2(2):
    settled: the run leaves `conversationCursor` where it was, so the next `conn.sync` lists the
    conversation again. A `requiresReauth` refusal (`1100`–`1102`) in particular neither settles nor
    is retried on the same connection (§5.10): skipping messages for good over an error that a fresh
-   token cures would be the wrong trade; the run after re-authentication takes it over. Re-reading a page costs nothing; advancing past
+   token cures would be the wrong trade; the run after re-authentication takes it over.
+   **`1201` AppDisabled is handled the same way** although §7.3 classes it terminal: the application
+   can be switched back on, and settling would step the cursors over messages that are still on the
+   server — permanently, for an outage that an operator ends. It neither settles nor is retried on
+   the same connection; the first run after the application is re-enabled takes it over. Re-reading a page costs nothing; advancing past
    an unrepaired conversation means the server never lists it again while it stays quiet.
 
 Steps 7 and 8 are missing from all five SDKs today, and each is its own silent loss:
@@ -785,7 +800,7 @@ another repair of it). The `toSeq` term is what makes this reach a repair that f
 the hole lies entirely above it. **This schedule, not §7.3's, governs repair retries.** Only a
 failure that is `isRetryable` (§7.3) or a transport failure / timeout is retried; the outcomes are
 three, as in §5.6 step 9 — a terminal refusal settles and is not retried, a `requiresReauth`
-refusal neither settles nor is retried here. The retry is dropped when it settles, when the socket
+refusal or a `1201` AppDisabled neither settles nor is retried here. The retry is dropped when it settles, when the socket
 closes (the next run takes over — §5.6 step 9 guarantees the conversation is listed) or on logout.
 This is the SDK's own repair, not a business call, so §7.3's "never auto-retry" does not forbid it.
 
@@ -1010,6 +1025,10 @@ envelope has no equivalent field. Clients apply their own full-jitter backoff: b
   general idempotency key on the WebSocket path; the window this describes — executed, answer on its
   way, connection lost — is not specific to a server shutting down, so it is part of what `1004`
   means rather than a defect to be closed.
+- **`1201` AppDisabled** — an operator switched the application off. Terminal for a business call
+  (§7.3), but **not** for the SDK's own gap repair: a repair refused with it neither settles nor is
+  retried on the same connection, like `1100`–`1102` (§5.6 step 9, §5.10) — the application can be
+  switched back on, and the messages are still there.
 - **`1202` QuotaExceeded**, **`1204` PlanExpired** — tenant billing. Never retry, and never bury:
   the integrator debugging this needs the code, not a generic failure.
 - **`1203` FeatureNotEnabled** — the tenant has the feature off (`EnablePresence`,
@@ -1421,14 +1440,20 @@ positive seqs; the mock gateway's `maxSeq` is stated per case.
   commit lands only after the hole is repaired.
 - **K8** `terminalRefusalSettlesLikeOversized` — the server refuses a repair with a terminal code
   (neither `isRetryable` nor `requiresReauth`) → `conversationNeedsReload` once, both cursors at
-  `toSeq`, `conversationCursor` advances as normal. Counter-case in the same test: refused with
-  `1101` → neither cursor nor `conversationCursor` moves, and no `conversationNeedsReload` is raised.
+  `toSeq`, `conversationCursor` advances as normal. Counter-cases in the same test: refused with
+  `1101`, and refused with `1201` → neither cursor nor `conversationCursor` moves, and no
+  `conversationNeedsReload` is raised.
 - **K9** `adoptedAtZeroFirstLiveSeqThreeRepairsFirst` — a conversation adopted at 0 whose first live
   message is seq 3 → 1 and 2 are repaired and handed over before 3.
 - **K10** `failedResumeRepairRetriesOnSameConnection` — a repair started by a `conn.sync` run fails
   (retryable) → without reconnecting, a fake clock advanced by 1 s retries `[mark + 1, toSeq]`, the
   retry succeeds and the messages are handed over; `conversationCursor` still stays for the next
   run (K5).
+- **K11** `ownSendAboveAHoleRepairsBeforeAdvancing` — a known conversation at `deliveredSeq = K`, the
+  acknowledgement of the user's own send comes back as `K+3` → without reconnecting, one `msg.sync`
+  asks for `[K+1, K+2]`, those two are handed over, and only then is `deliveredSeq` `K+3`; the live
+  echo of `K+3` is dropped as a duplicate and a following live `K+4` is handed over with no further
+  repair (§5.5).
 
 **Push (§6)**
 
@@ -1472,8 +1497,10 @@ endpoint is written, by the person who knows, not months later by whoever picks 
 ### 11.1 Changes to required behaviour
 
 - **2026-12-20 — one baseline for every conversation; repairs that settle; commits that do not
-  cross a hole.** §5.2(2) and (4), §5.4, §5.5 (live first sight), §5.6 steps 1, 3, 5, 8, 9, §5.7,
-  §5.10 (same-connection retry), §7.4 (`1004`), §10 case 7 and K1–K10. Five rules, all five SDKs:
+  cross a hole.** §5.2(2) and (4), §5.4, §5.5 (live first sight; an own-send acknowledgement above
+  a hole repairs it first), §5.6 steps 1, 3, 5, 8, 9 (`1201` neither settles nor is retried, like
+  `1100`–`1102`), §5.7, §5.10 (same-connection retry), §7.4 (`1004`, `1201`), §10 case 7 and
+  K1–K11. Five rules, all five SDKs:
   **A** `deliveredSeq := max(committedSeq, mark)` on every reconnect and the repair range computed
   from it, duplicates judged against the mark — for every conversation, not only uncommitted ones;
   **B** live first sight adopts at `seq − 1`, flushed before handover; **C** a run moves
