@@ -337,6 +337,10 @@ class ImClient {
 
     push.clearToken();
 
+    // The in-memory received marks describe what this signed-in session was shown; they are not
+    // part of the cursor store and do not survive the user leaving, whichever way the store goes.
+    _cursors.forgetReceived();
+
     if (clearCursors) {
       await _cursors.clear();
     } else {
@@ -377,7 +381,9 @@ class ImClient {
   /// 请在自己写库成功之后调用，而不是在回调返回时。回调返回只说明消息进了内存，崩溃就没了。
   Future<void> commit(String conversationId, int seq) => _cursors.commit(conversationId, seq);
 
-  /// Highest seq handed to the application in this process. In memory only.
+  /// Highest seq handed to the application in this process. In memory only; resets to
+  /// [committedSeq] on every connect — or, for a conversation never committed, to what this
+  /// process received contiguously (CONTRACT §5.2).
   int deliveredSeq(String conversationId) => _cursors.deliveredOf(conversationId);
 
   /// Highest seq the application has [commit]ted. This, and only this, is reported to the server.
@@ -620,17 +626,27 @@ class ImClient {
         ));
 
         final Map<String, int> maxSeqByConversation = <String, int>{};
+        final Map<String, int> repairs = <String, int>{};
         bool adopted = false;
 
         for (final ImConversationView view in result.conversations) {
-          maxSeqByConversation[view.conversationId] = view.maxSeq;
+          final String conversationId = view.conversationId;
+          maxSeqByConversation[conversationId] = view.maxSeq;
           if (view.updatedAt > maxUpdatedAt) maxUpdatedAt = view.updatedAt;
 
-          if (!_cursors.knows(view.conversationId)) {
+          if (!_cursors.knows(conversationId)) {
             // First sight: take the server's maxSeq rather than replaying a whole history into a
             // UI that has never shown it.
-            _cursors.adopt(view.conversationId, view.maxSeq);
+            _cursors.adopt(conversationId, view.maxSeq);
             adopted = true;
+          } else if (!_cursors.loadFailed && _cursors.committedOf(conversationId) <= 0) {
+            // Known, but never committed. The server only reports a gap for a conversation whose
+            // `convSeqs` position is above zero, so for this one no `gapsFrom` entry will ever
+            // come: the range is ours to compute, from what this process received contiguously.
+            // Leaving it to the server is "neither adopted nor repaired" (CONTRACT §5.6 step 3).
+            // Not while the store is frozen: then the SDK moves nothing by itself (§5.8).
+            final int from = _cursors.baselineOf(conversationId) + 1;
+            if (view.maxSeq >= from) repairs[conversationId] = from;
           }
         }
 
@@ -639,11 +655,17 @@ class ImClient {
         // everything in between — the original bug, re-created by the optimisation.
         if (adopted) await _cursors.flush();
 
+        // For everything that has committed, the server already worked out which conversations
+        // we are behind on. For the same conversation the self-computed range wins (§5.6 step 4).
         for (final MapEntry<String, int> gap in result.gapsFrom.entries) {
+          repairs.putIfAbsent(gap.key, () => gap.value);
+        }
+
+        for (final MapEntry<String, int> repair in repairs.entries) {
           await _repairConversation(
-            gap.key,
-            gap.value,
-            maxSeqByConversation[gap.key] ?? 0,
+            repair.key,
+            repair.value,
+            maxSeqByConversation[repair.key] ?? 0,
           );
         }
 
@@ -729,14 +751,24 @@ class ImClient {
       ));
 
       for (final ImMessage message in page.messages) {
-        _deliver(message);
+        _deliver(message, repairing: true);
       }
 
-      if (!page.hasMore) return;
+      if (!page.hasMore) {
+        // The server answered the whole window: seqs in it that did not come back are hidden from
+        // this user, not missing, so the contiguous received mark may step over them.
+        _cursors.markRangeReceived(conversationId, cursor, toSeq);
+        return;
+      }
 
       final int highest = page.messages.isEmpty
           ? page.maxSeq
           : page.messages.map((ImMessage m) => m.seq).reduce(max);
+
+      // Only a page that returned something says how far it read. An all-hidden page falls back to
+      // `page.maxSeq`, which is the conversation's maximum — not how far this page scanned — so it
+      // may not move the received mark; at worst the next reconnect repairs that stretch once more.
+      if (page.messages.isNotEmpty) _cursors.markRangeReceived(conversationId, cursor, highest);
 
       // Never move backwards, and never stand still: an empty page whose maxSeq is behind the
       // cursor would otherwise loop until the cap.
@@ -750,7 +782,7 @@ class ImClient {
   /// re-requesting a range we have already declined; raising the event is the only way the
   /// application ever learns there is a hole to refill.
   Future<void> _declineRepair(String conversationId, int toSeq) async {
-    await _cursors.commit(conversationId, toSeq);
+    await _cursors.skipTo(conversationId, toSeq);
     if (!_reloads.isClosed) _reloads.add(conversationId);
   }
 
@@ -789,9 +821,15 @@ class ImClient {
     _deliver(message);
   }
 
-  void _deliver(ImMessage message) {
+  /// Hands [message] to the application unless it is a duplicate. A message a repair returned is
+  /// judged against [ImCursors.repairFloorOf] rather than `deliveredSeq`: for a conversation never
+  /// committed, a seq the repair was asked for can sit below `deliveredSeq`, and dropping it there
+  /// loses it for good.
+  void _deliver(ImMessage message, {bool repairing = false}) {
     if (message.seq > 0) {
-      final int delivered = _cursors.deliveredOf(message.conversationId);
+      final int delivered = repairing
+          ? _cursors.repairFloorOf(message.conversationId)
+          : _cursors.deliveredOf(message.conversationId);
       if (delivered > 0 && message.seq <= delivered) return;
       _cursors.markDelivered(message.conversationId, message.seq);
     }

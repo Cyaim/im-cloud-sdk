@@ -13,6 +13,8 @@ import 'logging.dart';
 ///   Drives gap detection and duplicate suppression.
 /// - **`committedSeq`** — highest seq the application has said it durably stored. Written through
 ///   to the [ImCursorStore], and the only value ever reported in `convSeqs`.
+/// - **received mark** — highest seq this process received *contiguously*. In memory only, never
+///   reported, never reset on reconnect; the baseline for a conversation that was never committed.
 ///
 /// Invariants, enforced here rather than at each call site:
 ///
@@ -55,8 +57,20 @@ class ImCursors {
   /// 丢一次去抖后的 commit = 一条重复投递；丢一次 adopt = 永久静默丢消息。
   final Duration _debounce;
 
+  // All three maps are only ever touched synchronously from this isolate's event loop — no method
+  // here awaits between reading one and writing another — so they share the one guard Dart has:
+  // a reset and the read of the received mark cannot interleave with a delivery.
   final Map<String, int> _delivered = <String, int>{};
   final Map<String, int> _committed = <String, int>{};
+
+  /// What this process has received, per conversation, as a **contiguous** high-water mark. Memory
+  /// only: never written to the store, never reported in [convSeqs], and — unlike `_delivered` —
+  /// never cleared by [resetDeliveredToCommitted]. It is the baseline for a conversation the
+  /// application has been shown but has never committed (see [knows], CONTRACT §5.2).
+  ///
+  /// 本进程已收到的连续高水位：只在内存、不写存储、不进 convSeqs，也不被重连的重置清掉。
+  /// 它是「收到过但从未提交」的会话在重连时的基线。
+  final Map<String, int> _received = <String, int>{};
 
   int _conversationCursor = 0;
   bool _loaded = false;
@@ -106,11 +120,37 @@ class ImCursors {
 
   int committedOf(String conversationId) => _committed[conversationId] ?? 0;
 
-  /// True when the loaded snapshot, or this session, already knows this conversation. False is
-  /// what triggers adoption (§5.5), so it must never be true for a conversation the store failed
+  /// Highest seq this process has received **without a hole below it** (since the first one it
+  /// received, or since the committed / adopted / declined position). Memory only. Not reset on
+  /// reconnect. Zero when this process has received nothing contiguous for the conversation.
+  int receivedOf(String conversationId) => _received[conversationId] ?? 0;
+
+  /// The position a reconnect resumes this conversation from: `committedSeq` once the application
+  /// has committed anything, otherwise what this process received contiguously (CONTRACT §5.2).
+  int baselineOf(String conversationId) {
+    final int committed = committedOf(conversationId);
+    return committed > 0 ? committed : receivedOf(conversationId);
+  }
+
+  /// Whether this conversation is *not* first sight — the exact question the adoption branch asks
+  /// (§5.5): the loaded snapshot, or this session, has an entry for it, **or** this process has
+  /// received something in it.
+  ///
+  /// The second half is what keeps a conversation the application has been shown but has never
+  /// committed from being adopted on reconnect. Adopting it there takes the server's newest
+  /// `maxSeq` and silently drops everything that landed while the socket was down — measured on a
+  /// rolling gateway restart as 151 sent / 150 received, seq 76 missing for good.
+  ///
+  /// Being known is only half of it: such a conversation has no `convSeqs` entry (or a zero one),
+  /// and the server only reports a gap for a position above zero — so the resume run computes that
+  /// conversation's repair range itself, from [baselineOf]. Without that it would be neither
+  /// adopted nor repaired.
+  ///
+  /// False is what triggers adoption, so it must never be true for a conversation the store failed
   /// to tell us about — which is why [loadFailed] blocks adoption outright instead of relying on
   /// this.
-  bool knows(String conversationId) => _committed.containsKey(conversationId);
+  bool knows(String conversationId) =>
+      _committed.containsKey(conversationId) || receivedOf(conversationId) > 0;
 
   /// Reads the store exactly once. Rethrows whatever the store threw, after marking the session
   /// frozen, so the caller can surface it to the application.
@@ -165,16 +205,92 @@ class ImCursors {
   /// crashed, or simply had not got to it — must be delivered again. Leaving `deliveredSeq` where
   /// it was makes the redelivery look like a duplicate and drops it, which turns at-least-once
   /// into at-most-once at exactly the moment at-least-once was the point.
+  ///
+  /// A conversation the application has never committed (no snapshot entry, or a zero one) resets
+  /// to [receivedOf] instead: it has no committed position to go back to, and going back to zero
+  /// would let the first live message after the reconnect skip gap detection altogether.
+  /// Conversations that have committed keep the at-least-once redelivery of everything past
+  /// `committedSeq`.
   void resetDeliveredToCommitted() {
     _delivered
       ..clear()
       ..addAll(_committed);
+    for (final MapEntry<String, int> entry in _received.entries) {
+      if (committedOf(entry.key) <= 0 && entry.value > 0) {
+        _delivered[entry.key] = entry.value;
+      }
+    }
   }
 
   /// Records that [seq] reached the application. Never written to the store.
   void markDelivered(String conversationId, int seq) {
-    if (seq <= (_delivered[conversationId] ?? 0)) return;
-    _delivered[conversationId] = seq;
+    if (seq <= 0) return;
+    if (seq > (_delivered[conversationId] ?? 0)) _delivered[conversationId] = seq;
+    _noteReceived(conversationId, seq);
+  }
+
+  /// A `msg.sync` answer covered `[fromSeq, throughSeq]` completely. Seqs inside it that did not
+  /// come back (hidden from this user, deleted) are not holes, so the contiguous mark may step over
+  /// them — but only if the range starts at or below the mark's next seq; a range above a real hole
+  /// leaves the mark where it is.
+  void markRangeReceived(String conversationId, int fromSeq, int throughSeq) {
+    if (throughSeq <= 0 || throughSeq < fromSeq) return;
+    final int? base = _receivedBase(conversationId);
+    if (base == null) return;
+    if (fromSeq <= base + 1 && throughSeq > base) _received[conversationId] = throughSeq;
+  }
+
+  /// The seq at or below which a message a **repair** returned is a duplicate.
+  ///
+  /// `deliveredSeq` for a conversation that has committed — unchanged. For one that never has, the
+  /// lower of `deliveredSeq` and the received mark (when there is one): `deliveredSeq` can sit
+  /// above a hole there (our own send's seq is marked delivered), and judging the repair by it
+  /// would drop exactly the seqs the repair was asked for — after which the window's
+  /// full answer moves the mark past them for good. Something in `(mark, deliveredSeq]` the
+  /// application already had arrives once more, which is at-least-once doing its job.
+  ///
+  /// 从未提交的会话，补洞返回的消息按「是否在连续已收到范围内」判重，而不是按已送达判重。
+  int repairFloorOf(String conversationId) {
+    final int delivered = deliveredOf(conversationId);
+    if (committedOf(conversationId) > 0) return delivered;
+    // Handed over when above either: `seq > deliveredSeq || seq > receivedSeq`.
+    final int? received = _received[conversationId];
+    if (received == null) return delivered;
+    return received < delivered ? received : delivered;
+  }
+
+  /// Forgets the received marks — and only them. For a session that is ending (logout): the marks
+  /// describe what *this* signed-in user was shown in this process, and must not make a
+  /// conversation look known to whoever connects next.
+  void forgetReceived() => _received.clear();
+
+  /// Where the contiguous mark currently stands: its own value, else the committed position (an
+  /// entry of zero included — an adoption at zero means "everything from 1 is owed"), else nothing.
+  ///
+  /// Nullable on purpose. "No record" and "a record of 0" are different answers and must not
+  /// collapse into one default of 0: with no record the first seq received starts the mark, with a
+  /// record of 0 only seq 1 can move it.
+  int? _receivedBase(String conversationId) =>
+      _received[conversationId] ?? _committed[conversationId];
+
+  void _noteReceived(String conversationId, int seq) {
+    final int? base = _receivedBase(conversationId);
+    if (base == null) {
+      // First seq this process has for a conversation it holds no position in: that is where the
+      // mark starts. Whatever came before it was never shown here, exactly as with an adoption.
+      _received[conversationId] = seq;
+      return;
+    }
+    // Contiguous only. A seq past a hole does not move the mark — taking the maximum would step
+    // over the hole, and the next reconnect would resume from beyond a message nobody received.
+    if (seq == base + 1) _received[conversationId] = seq;
+  }
+
+  /// `received := max(received, seq)` — for a position the SDK itself declared the conversation
+  /// to be at (adoption, a declined repair), which is the contiguous base from there on.
+  void _liftReceived(String conversationId, int seq) {
+    final int current = receivedOf(conversationId);
+    _received[conversationId] = seq > current ? seq : current;
   }
 
   /// The application has durably stored everything up to [seq]. Monotonic: a lower seq is ignored
@@ -193,6 +309,13 @@ class ImCursors {
     return _scheduleSave();
   }
 
+  /// A declined repair (§5.6 step 5): the range up to [seq] is handed to the application as
+  /// "reload", not as a hole to resume from, so the received mark moves with the commit.
+  Future<void> skipTo(String conversationId, int seq) {
+    if (seq > 0) _liftReceived(conversationId, seq);
+    return commit(conversationId, seq);
+  }
+
   /// First sight of a conversation: take the server's `maxSeq` as both cursors rather than
   /// replaying a whole history into a UI that has never shown it.
   ///
@@ -205,6 +328,9 @@ class ImCursors {
 
     _committed[conversationId] = seq;
     _delivered[conversationId] = seq;
+    // Everything up to the adopted position counts as received: it is the contiguous base from
+    // here. An adoption at zero leaves a mark of 0, so seq 1 is still owed.
+    _liftReceived(conversationId, seq);
     _dirty = true;
   }
 
@@ -243,6 +369,7 @@ class ImCursors {
     _debounceTimer = null;
     _delivered.clear();
     _committed.clear();
+    _received.clear();
     _conversationCursor = 0;
     _dirty = false;
 
