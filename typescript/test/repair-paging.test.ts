@@ -117,6 +117,10 @@ describe('gap repair paging', () => {
   it('gives up and asks for a reload rather than spinning on a server that never says hasMore false', async () => {
     // A guard, not a feature. The alternative is a client that burns a phone's battery on a bug it
     // cannot fix, and never tells anyone.
+    //
+    // The server here answers every page with the same old message and "there is more" — no forward
+    // progress. (An *empty* page with hasMore is not that: it read `limit` hidden rows and the loop
+    // continues past them, CONTRACT §5.9 — see 'P7 allHiddenPageWithHasMoreContinues'.)
     const store = new RecordingCursorStore({ convSeqs: { c1: 0 }, conversationCursor: 0 });
     const { client, reloads } = await openClient({ cursorStore: store }, {
       conversations: [{ conversationId: 'c1', maxSeq: 400, updatedAt: 1 }],
@@ -126,18 +130,21 @@ describe('gap repair paging', () => {
 
     const socket = FakeSocket.latest;
 
-    // Always "there is more", never any progress. One page is enough: the loop detects that the
-    // next cursor would not move and stops immediately.
-    await until(() => socket.requestsTo('msg.sync').length === 1);
-    const request = socket.requestsTo('msg.sync')[0]!;
-    socket.reply(request.id, 'msg.sync', {
-      conversationId: 'c1',
-      messages: [],
-      maxSeq: 0,
-      hasMore: true,
-    });
+    // Page 1 returns seq 1 and "more"; page 2 (from 2) returns seq 1 again: the next cursor would
+    // not move, so the loop stops there.
+    for (let page = 0; page < 2; page++) {
+      await until(() => socket.requestsTo('msg.sync').length === page + 1);
+      const request = socket.requestsTo('msg.sync')[page]!;
+      socket.reply(request.id, 'msg.sync', {
+        conversationId: 'c1',
+        messages: [message('c1', 1)],
+        maxSeq: 400,
+        hasMore: true,
+      });
+    }
 
     await until(() => reloads.length === 1);
+    assert.equal(socket.requestsTo('msg.sync').length, 2);
     assert.deepEqual(reloads, ['c1']);
     assert.equal(client.committedSeq('c1'), 400);
   });

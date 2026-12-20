@@ -31,10 +31,25 @@ five SDKs carry the whole set.
   transport failures are retried; the retry is dropped when it settles, when the socket leaves
   `open`, and on `disconnect()` / `logout()` — no timer is left behind.
 - **A terminal refusal settles like an oversized gap**: both cursors to the far end, commit,
-  `onConversationNeedsReload`. **`1100`–`1102` and `1201` AppDisabled** neither settle nor are
-  retried on this connection — the next run after re-authentication or re-enabling takes them over.
-- Added `ImClientOptions.timers` (`ImTimers`), injectable only so tests can drive the retry with a
-  fake clock, and `repairRetryDelay` with its three constants in the backoff exports.
+  `onConversationNeedsReload`. **The held codes — `1100`–`1102`, `1201` AppDisabled, `2101`
+  AppSuspended, `2102` AppDeleted** — neither settle nor are retried on this connection; the next
+  run after re-authentication, re-enabling, payment or restore takes them over.
+- **No attempt limit, one report at the ceiling**: when the retry's backoff reaches 30 s,
+  `onError` receives one error (the last failure's code, the conversation) — once per retry, not
+  every 30 s.
+- **An all-hidden `msg.sync` page with `hasMore` no longer ends the repair.** It read `limit` rows
+  that are all hidden from this user, so the loop continues from `cursor + limit` and the mark
+  crosses that span; before, it jumped to `maxSeq + 1` and the rest of the range was skipped for
+  good (only with `maxAutoRepairSeq` above 500).
+- **A commit for a conversation the SDK has no record of** (no stored entry, nothing received —
+  typically re-deriving cursors before the first `connect()`) establishes the position instead of
+  being held; held, the resume run adopted `maxSeq` over it and the messages between were lost. A
+  snapshot loaded after such a commit no longer lowers it.
+- **A failed cursor write is retried on its own timer** (the debounce interval, 1 s when it is off,
+  doubling to 30 s) until it lands, and each failure is still surfaced through `onError`. Before, a
+  failed live first-sight adoption waited for an unrelated write that might never come.
+- `repairRetryBase` / `repairRetryDelay` and their three constants are in the backoff exports. The
+  retry's timer seam is internal (not on `ImClientOptions`, not exported).
 
 ### Changed (2026-12-20, one baseline for every conversation)
 

@@ -159,7 +159,9 @@ the same way, and `conversationCursor` only advances once a run has read every p
 repair it started has settled. A repair that fails is retried on the same socket — after 1 s,
 doubling to 30 s, ±20 % — without waiting for a reconnect; one the server refuses for good (you are
 no longer in the group, say) is skipped exactly like an oversized gap and reported through
-`onConversationNeedsReload`; one refused with `1100`–`1102` or `1201` is left for the next connect.
+`onConversationNeedsReload`; one refused with `1100`–`1102`, `1201`, `2101` or `2102` (a token, an
+operator or a payment cures it, and the messages are still there) is left for the next connect. The
+retry has no attempt limit; when it reaches the 30 s ceiling `onError` hears about it once.
 
 **Swaps an expired token without reconnecting.** A request answered `1101` triggers `conn.reauth` on
 the socket that is already open, then the request is reissued once. On the flaky network where

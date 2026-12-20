@@ -19,7 +19,7 @@ import {
   type ConnectionState,
   type ImRequestOptions,
 } from './connection.js';
-import { repairRetryDelay } from './backoff.js';
+import { REPAIR_RETRY_MAX_MS, repairRetryBase, repairRetryDelay } from './backoff.js';
 import { ImCursorScope, ImCursors, type ImCursorSnapshot, type ImCursorStore } from './cursors.js';
 import { readDeskEvent, type DeskEvent } from './desk.js';
 import { ImDeviceLogs } from './devicelogs.js';
@@ -41,15 +41,15 @@ import {
   asId,
   asLong,
   isRetryableCode,
-  requiresReauthCode,
 } from './protocol.js';
 
 /**
- * The timer pair the same-connection repair retry runs on (CONTRACT §5.10). Injectable only so tests
- * can drive that retry with a fake clock; leave it unset. Request timeouts and the cursor debounce do
- * not use it.
+ * The timer pair the same-connection repair retry runs on (CONTRACT §5.10). **Internal**: not on
+ * `ImClientOptions` and not exported from the package — the other four SDKs drive the same retry with
+ * their platform's virtual time, and an integrator able to swap it could switch the retry off. Tests
+ * attach a fake clock with {@link withRepairTimers}.
  *
- * 同连接补洞重试用的定时器。可注入只是为了让测试用假时钟推进它；应用不要设。请求超时与游标防抖不走它。
+ * 同连接补洞重试用的定时器。内部接口：不在 ImClientOptions 上、包入口不导出；测试经 withRepairTimers 注入假时钟。
  */
 export interface ImTimers {
   setTimeout(callback: () => void, ms: number): unknown;
@@ -68,6 +68,30 @@ const defaultTimers: ImTimers = {
   },
 };
 
+const repairTimers = new WeakMap<ImClientOptions, ImTimers>();
+
+/**
+ * Test seam: the client built from `options` runs its repair retry on `timers`. Lives in this module
+ * only — `index.ts` does not export it, and the package `exports` map exposes nothing else.
+ */
+export function withRepairTimers(options: ImClientOptions, timers: ImTimers): ImClientOptions {
+  repairTimers.set(options, timers);
+  return options;
+}
+
+/**
+ * Refusals that neither settle a repair nor are retried on the same connection (CONTRACT §7.3,
+ * "held for the SDK's own repair"): `1100`–`1102` (a fresh token cures them), `1201` AppDisabled,
+ * `2101` AppSuspended and `2102` AppDeleted (an operator, a payment or a restore within the
+ * protection period brings the application back, and its messages are still on the server). Settling
+ * on any of them would step the cursors over those messages for good. Numeric on purpose: the shared
+ * error table names `2101`/`2102` in no client SDK yet, and the parity guard requires a code two SDKs
+ * name to be named by all five.
+ *
+ * 补洞的 held 码（契约 §7.3 一处定义）：1100–1102、1201、2101、2102——既不 settle、也不在本连接重试。
+ */
+const REPAIR_HELD_CODES: ReadonlySet<number> = new Set([1100, 1101, 1102, 1201, 2101, 2102]);
+
 /**
  * What a repair came to — three outcomes, not two (CONTRACT §5.6 step 9, §5.10):
  *
@@ -75,12 +99,11 @@ const defaultTimers: ImTimers = {
  *   server refused it with a terminal code (handled exactly as oversized). Nothing is owed.
  * - `retry` — a retryable code (`1000`/`1003`/`1004`/`1005`) or a transport failure. Not settled;
  *   retried on this connection with backoff.
- * - `held` — `1100`–`1102` or `1201` AppDisabled. Not settled and **not** retried on this connection:
- *   a fresh token or an operator cures it, and stepping over messages still on the server for that
- *   would be the wrong trade. The next `conn.sync` run takes it over.
+ * - `held` — a code in {@link REPAIR_HELD_CODES}. Not settled and **not** retried on this connection:
+ *   the next `conn.sync` run takes it over.
  *
  * 补洞三种结果：settled（答完整 / 超限放弃 / 终局错误码按超限处理）、retry（可重试或传输失败，同连接退避重试）、
- * held（1100–1102 与 1201：既不算 settled，也不在本连接重试，交给下一轮）。
+ * held（1100–1102、1201、2101、2102：既不算 settled，也不在本连接重试，交给下一轮）。
  */
 type RepairOutcome = 'settled' | 'retry' | 'held';
 
@@ -94,6 +117,10 @@ interface RepairRetry {
   epoch: number;
   /** Pending timer, or `null` while the retry waits in (or runs on) the conversation's queue. */
   handle: unknown;
+  /** The most recent failure, for the one report at the backoff ceiling. */
+  lastError: unknown;
+  /** Whether this entry has reported reaching the 30 s ceiling — once per entry, not every 30 s. */
+  reportedCeiling: boolean;
 }
 
 export interface ImClientOptions extends ConnectionOptions {
@@ -152,12 +179,6 @@ export interface ImClientOptions extends ConnectionOptions {
    * 内存环形缓冲只覆盖本次进程，而控制台会把这个区别显示出来。
    */
   logStore?: ImLogStore;
-
-  /**
-   * Timers for the same-connection gap-repair retry (CONTRACT §5.10). Injectable only so tests can
-   * drive that retry with a fake clock — leave it unset.
-   */
-  timers?: ImTimers;
 }
 
 export type MessageListener = (message: ImMessage) => void;
@@ -230,6 +251,8 @@ export class ImClient {
    * timer from an old socket firing on a new one would race that run's own repair.
    */
   private readonly repairRetries = new Map<string, RepairRetry>();
+  /** The last `msg.sync` failure per conversation, for the retry's one report at the ceiling. */
+  private readonly lastRepairError = new Map<string, unknown>();
   private readonly timers: ImTimers;
 
   /** Bumped on every `open`; a retry belongs to the connection it was scheduled on. */
@@ -299,7 +322,7 @@ export class ImClient {
     this.connection = new ImConnection(options);
     this.maxAutoRepair = options.maxAutoRepairSeq ?? 500;
     this.syncPageLimit = options.syncPageLimit ?? 200;
-    this.timers = options.timers ?? defaultTimers;
+    this.timers = repairTimers.get(options) ?? defaultTimers;
 
     this.cursors = new ImCursors(options.cursorStore, {
       scope: ImCursorScope.of(options.endpoint, options.appId, options.userId),
@@ -531,7 +554,9 @@ export class ImClient {
    * is always safe.
    *
    * A commit never carries the stored cursor over a hole (CONTRACT §5.2(4)): one above what this
-   * process received contiguously is held, and lands when the hole below it has been repaired.
+   * process received contiguously is held, and lands when the hole below it has been repaired. For a
+   * conversation the SDK has no record of at all (no stored entry, nothing received — say, before the
+   * first `connect()`), the commit establishes the position, and the next run repairs from above it.
    */
   commit(conversationId: string, seq: number): void {
     this.cursors.commit(conversationId, asLong(seq));
@@ -806,14 +831,15 @@ export class ImClient {
         return 'settled';
       }
 
+      // The server clamps to 500 whatever we ask, so asking for more is asking for silence.
+      const limit = Math.min(toSeq - cursor + 1, SERVER_SYNC_CEILING);
       let page: SyncMessagesResult;
       try {
         page = await this.msg.sync({
           conversationId,
           fromSeq: cursor,
           toSeq,
-          // The server clamps to 500 whatever we ask, so asking for more is asking for silence.
-          limit: Math.min(toSeq - cursor + 1, SERVER_SYNC_CEILING),
+          limit,
           ascending: true,
         });
       } catch (error) {
@@ -853,19 +879,28 @@ export class ImClient {
         return 'settled';
       }
 
-      const next = (highest > 0 ? highest : asLong(page.maxSeq)) + 1;
-      if (next <= cursor) {
+      if (highest === 0) {
+        // Every row of the page was hidden from this user, and there is more. The server sets
+        // `hasMore` only when the raw window held `limit` rows (`Count >= limit`), ascending from
+        // `cursor` with unique seqs — so every seq in `[cursor, cursor + limit - 1]` that exists was
+        // in it and is hidden: nothing there is owed, and the next page starts right after it
+        // (CONTRACT §5.9). Jumping to `page.maxSeq + 1` instead, as this did until 2026-12-20, ended
+        // the loop and skipped the rest of the range for good (reachable with maxAutoRepairSeq > 500).
+        // 整页隐藏且 hasMore：[cursor, cursor+limit−1] 里存在的都在原始窗口里、都被隐藏，从 cursor+limit 续翻。
+        this.cursors.markRangeReceived(conversationId, cursor, cursor + limit - 1);
+        cursor += limit;
+        continue;
+      }
+
+      if (highest < cursor) {
         // No forward progress: `hasMore` is true but the page told us nothing new. Same treatment
         // as the iteration cap.
         this.skipAndReload(conversationId, toSeq);
         return 'settled';
       }
 
-      // Only a page that returned something says how far it read. An all-hidden page falls back to
-      // `page.maxSeq`, which is the conversation's maximum — not how far this page scanned — so it
-      // may not move the received mark; at worst the next reconnect repairs that stretch once more.
-      if (highest > 0) this.cursors.markRangeReceived(conversationId, cursor, highest);
-      cursor = next;
+      this.cursors.markRangeReceived(conversationId, cursor, highest);
+      cursor = highest + 1;
     }
 
     // `hasMore` on a page that already reached `toSeq`: the window has been read to its end.
@@ -875,15 +910,15 @@ export class ImClient {
   /**
    * The three-way split of a failed `msg.sync` (CONTRACT §5.6 step 9, §5.10, §7.3–7.4).
    *
-   * - `1100`–`1102` (`requiresReauth`) and `1201` AppDisabled → `held`: not settled, not retried here.
-   *   `1201` is terminal for a business call, but the application can be switched back on and the
-   *   messages are still on the server — settling would step over them for good.
+   * - {@link REPAIR_HELD_CODES} (`1100`–`1102`, `1201`, `2101`, `2102`) → `held`: not settled, not
+   *   retried here. Checked first: `1201`, `2101` and `2102` are terminal for a business call, but the
+   *   application comes back and the messages are still on the server.
    * - `isRetryable`, or no error code at all (the socket write threw) → `retry`.
    * - anything else is terminal → exactly the oversized treatment: both cursors and the mark to
    *   `toSeq`, commit, `conversationNeedsReload` → `settled`. Otherwise one conversation the user was
    *   removed from would hold `conversationCursor` back for ever.
    *
-   * 1100–1102 与 1201：不 settle、不在本连接重试；可重试或无错误码（传输失败）：重试；其余终局码：按超限处理并 settle。
+   * held 码（1100–1102、1201、2101、2102）：不 settle、不在本连接重试；可重试或无错误码（传输失败）：重试；其余终局码：按超限处理并 settle。
    */
   private classifyRepairFailure(
     conversationId: string,
@@ -894,7 +929,9 @@ export class ImClient {
     const code = error instanceof ImError ? error.code : null;
     const range = `${conversationId} [${fromSeq}, ${toSeq}]`;
 
-    if (code !== null && (requiresReauthCode(code) || code === ImErrorCode.AppDisabled)) {
+    this.lastRepairError.set(conversationId, error);
+
+    if (code !== null && REPAIR_HELD_CODES.has(code)) {
       this.log.warn(`repair ${range} refused with ${code}; left for the next conn.sync run`);
       return 'held';
     }
@@ -938,12 +975,38 @@ export class ImClient {
     }
     if (existing?.handle != null) this.timers.clearTimeout(existing.handle);
 
-    const entry: RepairRetry = { attempt: 1, toSeq, epoch, handle: null };
+    const entry: RepairRetry = {
+      attempt: 1,
+      toSeq,
+      epoch,
+      handle: null,
+      lastError: this.lastRepairError.get(conversationId),
+      reportedCeiling: false,
+    };
     this.repairRetries.set(conversationId, entry);
     this.armRepairRetry(conversationId, entry);
   }
 
   private armRepairRetry(conversationId: string, entry: RepairRetry): void {
+    // No cap on attempts (§5.10): the retry ends when it settles or the socket goes. But once the
+    // backoff reaches its 30 s ceiling the integrator hears about it — once per entry, not every
+    // 30 s — because "this conversation cannot be repaired" is otherwise invisible to it.
+    // 不设次数上限；退避到达 30 秒上限时经 onError 报一次（每个会话每轮重试一次）。
+    if (!entry.reportedCeiling && repairRetryBase(entry.attempt) >= REPAIR_RETRY_MAX_MS) {
+      entry.reportedCeiling = true;
+      const cause = entry.lastError;
+      const code = cause instanceof ImError ? cause.code : ImErrorCode.InternalError;
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      this.raise(
+        new ImError(
+          code,
+          `gap repair of ${conversationId} up to seq ${entry.toSeq} still failing after ${entry.attempt} ` +
+            `attempts (${detail}); retrying every ${REPAIR_RETRY_MAX_MS / 1000} s on this connection`,
+          null,
+          'msg.sync',
+        ),
+      );
+    }
     const delay = repairRetryDelay(entry.attempt, this.options.random ?? Math.random);
     entry.handle = this.timers.setTimeout(() => {
       entry.handle = null;
@@ -975,6 +1038,7 @@ export class ImClient {
     if (!this.isLiveRetry(conversationId, entry)) return;
 
     if (outcome === 'retry' && this.connection.currentState === 'open') {
+      entry.lastError = this.lastRepairError.get(conversationId);
       entry.attempt++;
       this.armRepairRetry(conversationId, entry);
       return;
@@ -982,6 +1046,7 @@ export class ImClient {
 
     // Settled, or held for re-authentication / re-enabling: either way not retried on this socket.
     this.repairRetries.delete(conversationId);
+    this.lastRepairError.delete(conversationId);
   }
 
   private isLiveRetry(conversationId: string, entry: RepairRetry): boolean {
@@ -999,6 +1064,7 @@ export class ImClient {
       entry.handle = null;
     }
     this.repairRetries.clear();
+    this.lastRepairError.clear();
   }
 
   /**

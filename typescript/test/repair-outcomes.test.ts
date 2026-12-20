@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { REPAIR_RETRY_MAX_MS, repairRetryDelay } from '../src/backoff.js';
 import { ImErrorCode } from '../src/protocol.js';
 import { FakeSocket, message, until } from './fake-socket.js';
-import { ManualTimers, RecordingCursorStore, closeAll, openClient } from './doubles.js';
+import type { ImCursorSnapshot } from '../src/cursors.js';
+import { ImClient } from '../src/client.js';
+import { ManualTimers, RecordingCursorStore, clientOptions, closeAll, openClient, opened } from './doubles.js';
 
 /**
  * CONTRACT §10 K5, K6, K8, K10 — a repair has an outcome (rule C) and a failed one is retried on the
@@ -151,12 +153,14 @@ describe('delivery rules (CONTRACT §10 K5, K6, K8, K10)', () => {
   });
 
   it('K8 terminalRefusalSettlesLikeOversized', async () => {
-    // One scenario, three refusals: a terminal code settles exactly like an oversized range; 1101 and
-    // 1201 neither settle nor are retried on this connection.
+    // One scenario, five refusals: a terminal code settles exactly like an oversized range; the held
+    // codes (§7.3: 1101 without a token refresh, 1201, 2101, 2102) neither settle nor are retried here.
     const cases: { code: number; settles: boolean }[] = [
       { code: ImErrorCode.NotGroupMember, settles: true },
       { code: ImErrorCode.TokenExpired, settles: false },
       { code: ImErrorCode.AppDisabled, settles: false },
+      { code: 2101 /* AppSuspended */, settles: false },
+      { code: 2102 /* AppDeleted */, settles: false },
     ];
 
     for (const { code, settles } of cases) {
@@ -543,5 +547,281 @@ describe('repair outcomes — adversarial probes', () => {
     assert.ok(waited >= 700, `waited ${waited} ms`);
     socket.reply(socket.requestsTo('msg.sync')[1]!.id, 'msg.sync', { conversationId: 'c1', messages: window('c1', 4, 6), maxSeq: 6, hasMore: false });
     await until(() => delivered.length === 4);
+  });
+});
+
+/**
+ * P1–P8 (CONTRACT §10): the 2026-12-20 review's probes, kept as conformance cases every SDK carries
+ * under the same names. P1, P7 and P8 pin fixes made after the review (a commit before connect for a
+ * conversation with no record; an all-hidden page with `hasMore`; a failed adoption write); P6 pins
+ * the held codes 2101 / 2102; the rest pin behaviour the review confirmed.
+ *
+ * 契约 §10 的 P1–P8：监工探针固化成五份同名的正式用例。
+ */
+describe('delivery rules (CONTRACT §10 P1–P8)', () => {
+  beforeEach(() => FakeSocket.reset());
+  afterEach(closeAll);
+
+  it('P1 commitBeforeConnectForUnrecordedConversationIsKept', async () => {
+    const store = new RecordingCursorStore();
+    const client = new ImClient(clientOptions({ cursorStore: store }));
+    opened.push(client);
+    const delivered: number[] = [];
+    client.onMessage((m) => delivered.push(m.seq));
+
+    // The app re-derives its cursor from its own database before connecting; the SDK has no record.
+    client.commit('c1', 50);
+    void client.connect();
+    await until(() => FakeSocket.instances.length > 0);
+    const socket = FakeSocket.latest;
+    socket.open();
+    await until(() => socket.requestsTo('conn.sync').length > 0);
+    assert.deepEqual(socket.requestsTo('conn.sync')[0]!.body.convSeqs, { c1: 50 }, 'the commit is the position');
+    socket.replyLatest('conn.sync', { conversations: [{ conversationId: 'c1', maxSeq: 80, updatedAt: T }], gapsFrom: { c1: 51 }, hasMore: false });
+
+    await until(() => socket.requestsTo('msg.sync').length === 1);
+    const repair = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(repair.body.fromSeq, 51, 'repaired from above the commit, not adopted at maxSeq');
+    assert.equal(repair.body.toSeq, 80);
+    socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: window('c1', 51, 80), maxSeq: 80, hasMore: false });
+    await until(() => delivered.length === 30);
+    assert.deepEqual(delivered, Array.from({ length: 30 }, (_, i) => 51 + i));
+    assert.equal(client.committedSeq('c1'), 50, 'nothing adopted over it');
+  });
+
+  it('P2 ownSendHoleRetriedOnSameConnection', async () => {
+    const K = 20;
+    const timers = new ManualTimers();
+    const store = new RecordingCursorStore({ convSeqs: { c1: K }, conversationCursor: 0 });
+    const { client, delivered } = await openClient({ cursorStore: store, timers });
+    const socket = FakeSocket.latest;
+    const pending = client.msg.send({ conversationId: 'c1', content: { text: 'hi' } });
+    await until(() => socket.requestsTo('msg.send').length > 0);
+    const request = socket.requestsTo('msg.send')[0]!;
+    socket.reply(request.id, 'msg.send', { messageId: 9, seq: K + 3, conversationId: 'c1', clientMsgId: request.body.clientMsgId, createTime: 1 });
+    await pending;
+    client.commit('c1', K + 3);
+    await until(() => socket.requestsTo('msg.sync').length === 1);
+    socket.reply(socket.requestsTo('msg.sync')[0]!.id, 'msg.sync', null, ImErrorCode.ServiceUnavailable);
+    await until(() => client.deliveredSeq('c1') === K + 3);
+    assert.equal(client.committedSeq('c1'), K, 'the commit is held over the hole');
+    socket.push('evt.message', message('c1', K + 4));
+    await until(() => delivered.length === 1);
+
+    timers.advance(1000);
+    await until(() => socket.requestsTo('msg.sync').length === 2);
+    const retry = socket.requestsTo('msg.sync')[1]!;
+    assert.equal(retry.body.fromSeq, K + 1);
+    assert.equal(retry.body.toSeq, K + 4, 'max(deliveredSeq, toSeq of the failed repair)');
+    socket.reply(retry.id, 'msg.sync', { conversationId: 'c1', messages: window('c1', K + 1, K + 4), maxSeq: K + 4, hasMore: false });
+    await until(() => client.committedSeq('c1') === K + 3);
+    const seqs = delivered.map((m) => m.seq);
+    assert.equal(count(seqs, K + 1), 1);
+    assert.equal(count(seqs, K + 2), 1);
+    assert.equal(FakeSocket.instances.length, 1, 'no reconnect');
+    assert.equal(timers.pending, 0);
+  });
+
+  it('P3 terminalRetryLandsHeldCommitAboveFailedToSeq', async () => {
+    const timers = new ManualTimers();
+    const store = new RecordingCursorStore({ convSeqs: { c1: 4 }, conversationCursor: 0 });
+    const { client, delivered, reloads } = await openClient({ cursorStore: store, timers });
+    const socket = FakeSocket.latest;
+    socket.push('evt.message', message('c1', 8));
+    await until(() => socket.requestsTo('msg.sync').length === 1);
+    socket.reply(socket.requestsTo('msg.sync')[0]!.id, 'msg.sync', null, ImErrorCode.Timeout);
+    await until(() => delivered.length === 1);
+    socket.push('evt.message', message('c1', 9));
+    socket.push('evt.message', message('c1', 10));
+    await until(() => delivered.length === 3);
+    client.commit('c1', 10);
+    assert.equal(client.committedSeq('c1'), 4);
+
+    timers.advance(1000);
+    await until(() => socket.requestsTo('msg.sync').length === 2);
+    const retry = socket.requestsTo('msg.sync')[1]!;
+    assert.equal(retry.body.toSeq, 10, 'the retry reaches deliveredSeq, above the failed toSeq of 7');
+    socket.reply(retry.id, 'msg.sync', null, ImErrorCode.NotGroupMember);
+    await until(() => reloads.length === 1);
+    await settle();
+    assert.deepEqual(reloads, ['c1']);
+    assert.equal(client.committedSeq('c1'), 10, 'the held commit lands');
+    assert.equal(timers.pending, 0);
+  });
+
+  it('P4 reconnectDuringResumeRepair', async () => {
+    const timers = new ManualTimers();
+    const store = new RecordingCursorStore({ convSeqs: { c1: 10, c2: 20 }, conversationCursor: T });
+    const { client, delivered } = await openClient({ cursorStore: store, timers }, null);
+    let socket = FakeSocket.latest;
+    await until(() => socket.requestsTo('conn.sync').length > 0);
+    const listing = {
+      conversations: [
+        { conversationId: 'c1', maxSeq: 15, updatedAt: T + 1 },
+        { conversationId: 'c2', maxSeq: 25, updatedAt: T + 2 },
+      ],
+      gapsFrom: { c1: 11, c2: 21 },
+      hasMore: false,
+    };
+    socket.replyLatest('conn.sync', listing);
+    await until(() => socket.requestsTo('msg.sync').length === 1);
+
+    // c1's repair is in flight; the socket drops.
+    socket = await reconnect();
+    socket.replyLatest('conn.sync', listing);
+    const answered = new Set<string>();
+    await until(() => {
+      for (const r of socket.requestsTo('msg.sync')) {
+        if (answered.has(r.id)) continue;
+        answered.add(r.id);
+        const c = r.body.conversationId as string;
+        socket.reply(r.id, 'msg.sync', { conversationId: c, messages: window(c, r.body.fromSeq as number, r.body.toSeq as number), maxSeq: c === 'c1' ? 15 : 25, hasMore: false });
+      }
+      return client.cursorSnapshot().conversationCursor === T + 2;
+    });
+    await settle();
+    const c1 = delivered.filter((m) => m.conversationId === 'c1').map((m) => m.seq);
+    const c2 = delivered.filter((m) => m.conversationId === 'c2').map((m) => m.seq);
+    for (let seq = 11; seq <= 15; seq++) assert.equal(count(c1, seq), 1, `c1 ${seq} exactly once`);
+    for (let seq = 21; seq <= 25; seq++) assert.equal(count(c2, seq), 1, `c2 ${seq} exactly once`);
+    assert.equal(timers.pending, 0);
+  });
+
+  it('P5 oversizedLiveJumpWhileRetryArmed', async () => {
+    const timers = new ManualTimers();
+    const store = new RecordingCursorStore({ convSeqs: { c1: 4 }, conversationCursor: 0 });
+    const { client, delivered, reloads } = await openClient({ cursorStore: store, timers });
+    const socket = FakeSocket.latest;
+    socket.push('evt.message', message('c1', 8));
+    await until(() => socket.requestsTo('msg.sync').length === 1);
+    socket.reply(socket.requestsTo('msg.sync')[0]!.id, 'msg.sync', null, ImErrorCode.InternalError);
+    await until(() => delivered.length === 1);
+    client.commit('c1', 8);
+    assert.equal(timers.pending, 1);
+
+    socket.push('evt.message', message('c1', 700)); // gap [9, 699] is over 500
+    await until(() => delivered.length === 2);
+    assert.deepEqual(reloads, ['c1']);
+    assert.equal(client.committedSeq('c1'), 699, 'skipped to the far end; the held commit is covered');
+
+    timers.advance(120_000);
+    await settle();
+    assert.equal(socket.requestsTo('msg.sync').length, 1, 'the retry found nothing owed');
+    assert.equal(timers.pending, 0);
+  });
+
+  it('P6 repairRefusedWithAppSuspendedIsHeld', async () => {
+    for (const code of [2101, 2102]) {
+      FakeSocket.reset();
+      const timers = new ManualTimers();
+      const store = new RecordingCursorStore({ convSeqs: { c1: 10 }, conversationCursor: T });
+      const { client, delivered, reloads } = await openClient({ cursorStore: store, timers }, null);
+      let socket = FakeSocket.latest;
+      await until(() => socket.requestsTo('conn.sync').length > 0);
+      const listing = { conversations: [{ conversationId: 'c1', maxSeq: 15, updatedAt: T + 1 }], gapsFrom: { c1: 11 }, hasMore: false };
+      socket.replyLatest('conn.sync', listing);
+      await until(() => socket.requestsTo('msg.sync').length === 1);
+      socket.reply(socket.requestsTo('msg.sync')[0]!.id, 'msg.sync', null, code);
+      await settle();
+      await client.flushCursors();
+      assert.deepEqual(reloads, [], `${code}: no reload`);
+      assert.equal(client.committedSeq('c1'), 10, `${code}: not stepped over`);
+      assert.equal(client.cursorSnapshot().conversationCursor, T, `${code}: conversationCursor held`);
+      assert.equal(timers.pending, 0, `${code}: not retried on this connection`);
+
+      // The application comes back: the next run repairs.
+      socket = await reconnect();
+      socket.replyLatest('conn.sync', listing);
+      await until(() => socket.requestsTo('msg.sync').length === 1);
+      const repair = socket.requestsTo('msg.sync')[0]!;
+      assert.equal(repair.body.fromSeq, 11);
+      socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: window('c1', 11, 15), maxSeq: 15, hasMore: false });
+      await until(() => delivered.length === 5);
+      client.disconnect();
+    }
+  });
+
+  it('P7 allHiddenPageWithHasMoreContinues', async () => {
+    const store = new RecordingCursorStore({ convSeqs: { c1: 10 }, conversationCursor: T });
+    const { client, delivered } = await openClient({ cursorStore: store, maxAutoRepairSeq: 1000, timers: new ManualTimers() }, null);
+    const socket = FakeSocket.latest;
+    await until(() => socket.requestsTo('conn.sync').length > 0);
+    socket.replyLatest('conn.sync', { conversations: [{ conversationId: 'c1', maxSeq: 700, updatedAt: T + 1 }], gapsFrom: { c1: 11 }, hasMore: false });
+    await until(() => socket.requestsTo('msg.sync').length === 1);
+    const first = socket.requestsTo('msg.sync')[0]!;
+    assert.equal(first.body.limit, 500);
+    // 500 raw rows, 11..510, all hidden from this user; the server says hasMore.
+    socket.reply(first.id, 'msg.sync', { conversationId: 'c1', messages: [], maxSeq: 700, hasMore: true });
+
+    await until(() => socket.requestsTo('msg.sync').length === 2);
+    const second = socket.requestsTo('msg.sync')[1]!;
+    assert.equal(second.body.fromSeq, 511, 'continues right after the hidden page');
+    assert.equal(second.body.toSeq, 700);
+    socket.reply(second.id, 'msg.sync', { conversationId: 'c1', messages: window('c1', 511, 700), maxSeq: 700, hasMore: false });
+    await until(() => delivered.length === 190);
+    await until(() => client.cursorSnapshot().conversationCursor === T + 1);
+
+    // The mark crossed the hidden stretch: a commit of 700 lands at once.
+    client.commit('c1', 700);
+    assert.equal(client.committedSeq('c1'), 700);
+  });
+
+  it('P8 failedAdoptionWriteIsRetried', async () => {
+    class FailOnce extends RecordingCursorStore {
+      failed = false;
+      override save(snapshot: ImCursorSnapshot): void {
+        if (!this.failed && 'c1' in snapshot.convSeqs) {
+          this.failed = true;
+          throw new Error('transient');
+        }
+        super.save(snapshot);
+      }
+    }
+    const store = new FailOnce();
+    const { delivered, errors } = await openClient({ cursorStore: store, cursorFlushIntervalMs: 20 });
+    FakeSocket.latest.push('evt.message', message('c1', 301));
+    await until(() => delivered.length === 1);
+    assert.ok(errors.some((e) => /cursor store save failed/.test(e)), 'the failure is surfaced');
+
+    // Nothing else writes (no commit, no reconnect) — the adoption entry still reaches the store.
+    await until(() => store.saves.some((s) => s.convSeqs['c1'] === 300), 3000);
+  });
+});
+
+describe('repair retry ceiling (CONTRACT §5.10)', () => {
+  beforeEach(() => FakeSocket.reset());
+  afterEach(closeAll);
+
+  it('reports once through onError when the backoff reaches 30 s, and keeps retrying', async () => {
+    const timers = new ManualTimers();
+    const store = new RecordingCursorStore({ convSeqs: { c1: 3 }, conversationCursor: 0 });
+    const { errors } = await openClient({ cursorStore: store, timers });
+    const socket = FakeSocket.latest;
+    socket.push('evt.message', message('c1', 6));
+    await until(() => socket.requestsTo('msg.sync').length === 1);
+    socket.reply(socket.requestsTo('msg.sync')[0]!.id, 'msg.sync', null, ImErrorCode.InternalError);
+
+    const ceilingReports = () => errors.filter((e) => /still failing/.test(e));
+    // Retries 1..5 fail (bases 1, 2, 4, 8, 16 s); arming the 6th reaches the 30 s base.
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      await until(() => timers.pending === 1);
+      assert.equal(ceilingReports().length, 0, `nothing reported before the ceiling (attempt ${attempt})`);
+      timers.advance(timers.delays[0]!);
+      await until(() => socket.requestsTo('msg.sync').length === attempt + 1);
+      socket.reply(socket.requestsTo('msg.sync')[attempt]!.id, 'msg.sync', null, ImErrorCode.RateLimited);
+    }
+    await until(() => timers.pending === 1);
+    assert.equal(Math.round(timers.delays[0]!), 24000, '30 s − 20 % with random() = 0');
+    assert.equal(ceilingReports().length, 1);
+    assert.match(ceilingReports()[0]!, /^1003:/, 'carries the last failure\'s code');
+
+    // Two more failures at the ceiling: no further report, and it keeps retrying.
+    for (let attempt = 6; attempt <= 7; attempt++) {
+      timers.advance(timers.delays[0]!);
+      await until(() => socket.requestsTo('msg.sync').length === attempt + 1);
+      socket.reply(socket.requestsTo('msg.sync')[attempt]!.id, 'msg.sync', null, ImErrorCode.InternalError);
+      await until(() => timers.pending === 1);
+    }
+    assert.equal(ceilingReports().length, 1, 'once per retry, not every 30 s');
   });
 });

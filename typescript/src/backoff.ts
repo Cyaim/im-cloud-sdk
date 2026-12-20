@@ -80,10 +80,17 @@ export const REPAIR_RETRY_MAX_MS = 30_000;
 /** ±20 %: a draw is uniform in `base × [0.8, 1.2]`. */
 export const REPAIR_RETRY_JITTER = 0.2;
 
-/** Delay before the 1-based `attempt`-th retry of a failed repair. */
-export function repairRetryDelay(attempt: number, random: () => number = Math.random): number {
+/** The un-jittered base for the 1-based `attempt`-th retry: 1, 2, 4, 8, 16, then 30 s for good. */
+export function repairRetryBase(attempt: number): number {
   // Exponent clamped before it is used, so a conversation that fails for an hour cannot overflow it.
   const doublings = Math.min(Math.max(attempt - 1, 0), 5);
-  const base = Math.min(REPAIR_RETRY_MAX_MS, REPAIR_RETRY_BASE_MS * 2 ** doublings);
-  return base * (1 - REPAIR_RETRY_JITTER + 2 * REPAIR_RETRY_JITTER * random());
+  return Math.min(REPAIR_RETRY_MAX_MS, REPAIR_RETRY_BASE_MS * 2 ** doublings);
+}
+
+/**
+ * Delay before the 1-based `attempt`-th retry of a failed repair: the base ×[0.8, 1.2]. Jitter is
+ * applied around the capped base, so a single wait at the ceiling is 24–36 s (CONTRACT §5.10).
+ */
+export function repairRetryDelay(attempt: number, random: () => number = Math.random): number {
+  return repairRetryBase(attempt) * (1 - REPAIR_RETRY_JITTER + 2 * REPAIR_RETRY_JITTER * random());
 }

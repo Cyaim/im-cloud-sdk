@@ -182,11 +182,12 @@ describe('a conversation that is never committed', () => {
     assert.deepEqual(delivered.map((m) => m.seq), [1, 2, 3, 4]);
   });
 
-  it('does not move the mark past a page that returned nothing but said hasMore', async () => {
-    // An all-hidden page falls back to `page.maxSeq` for its next cursor, and that is the
-    // conversation's maximum, not how far the page scanned. Moving the mark to it would step over
-    // seqs nobody has read; leaving it costs one more repair on the next reconnect.
-    const { client, delivered } = await openClient();
+  it('moves the mark over a page that returned nothing but said hasMore by exactly what the page read', async () => {
+    // An all-hidden page with `hasMore` read `limit` raw rows from its cursor (CONTRACT §5.9): every
+    // seq in [cursor, cursor + limit − 1] is hidden, so the mark crosses that span — and not one seq
+    // further. Until 2026-12-20 the next cursor was `page.maxSeq + 1` (the conversation's maximum, not
+    // how far the page read) and the mark stayed put; that skipped the rest of the range for good.
+    const { client, delivered } = await openClient({ maxAutoRepairSeq: 1000 });
     let socket = FakeSocket.latest;
 
     socket.push('evt.message', message('c1', 1));
@@ -195,25 +196,28 @@ describe('a conversation that is never committed', () => {
 
     socket = await reconnect();
     socket.replyLatest('conn.sync', {
-      conversations: [{ conversationId: 'c1', maxSeq: 10, updatedAt: 1767225600000 }],
+      conversations: [{ conversationId: 'c1', maxSeq: 600, updatedAt: 1767225600000 }],
       gapsFrom: {},
       hasMore: false,
     });
     await until(() => socket.requestsTo('msg.sync').length > 0);
     const repair = socket.requestsTo('msg.sync')[0]!;
     assert.equal(repair.body.fromSeq, 3);
-    socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: [], maxSeq: 10, hasMore: true });
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(repair.body.limit, 500);
+    socket.reply(repair.id, 'msg.sync', { conversationId: 'c1', messages: [], maxSeq: 600, hasMore: true });
+    await until(() => socket.requestsTo('msg.sync').length === 2);
+    assert.equal(socket.requestsTo('msg.sync')[1]!.body.fromSeq, 503, 'the next page starts after what was read');
 
+    // The socket dies with page 2 unanswered: the next run resumes from the mark, 502 — not 2, not 600.
     socket = await reconnect();
-    assert.equal(client.deliveredSeq('c1'), 2, 'the mark stayed below what was never read');
+    assert.equal(client.deliveredSeq('c1'), 502, 'the mark crossed exactly the hidden span');
     socket.replyLatest('conn.sync', {
-      conversations: [{ conversationId: 'c1', maxSeq: 10, updatedAt: 1767225600000 }],
+      conversations: [{ conversationId: 'c1', maxSeq: 600, updatedAt: 1767225600000 }],
       gapsFrom: {},
       hasMore: false,
     });
     await until(() => socket.requestsTo('msg.sync').length > 0);
-    assert.equal(socket.requestsTo('msg.sync')[0]!.body.fromSeq, 3);
+    assert.equal(socket.requestsTo('msg.sync')[0]!.body.fromSeq, 503);
   });
 
   it('hands over a hole the live path stepped past, when the resume repair returns it', async () => {

@@ -7,7 +7,7 @@
  * a correct implementation from one that got there late.
  */
 
-import { ImClient, type ImClientOptions } from '../src/client.js';
+import { ImClient, type ImClientOptions, type ImTimers, withRepairTimers } from '../src/client.js';
 import { emptySnapshot, type ImCursorSnapshot, type ImCursorStore } from '../src/cursors.js';
 import type { ImMessage } from '../src/models.js';
 import { FakeSocket, until } from './fake-socket.js';
@@ -61,7 +61,7 @@ export class BlockingCursorStore implements ImCursorStore {
 }
 
 /**
- * A fake clock for the same-connection repair retry (`ImClientOptions.timers`). Nothing fires until a
+ * A fake clock for the same-connection repair retry (attached through the internal `withRepairTimers`). Nothing fires until a
  * test calls {@link advance}, so a failed repair in a test that does not care about the retry behaves
  * exactly as it did before the retry existed — deterministically, rather than racing a real 1 s timer.
  */
@@ -105,7 +105,21 @@ export class ManualTimers {
   }
 }
 
-export function clientOptions(overrides: Partial<ImClientOptions> = {}): ImClientOptions {
+/**
+ * What a test may override: the public options plus `timers`, the repair-retry clock. `timers` is not
+ * an `ImClientOptions` field — it goes through the internal seam. Pass `timers: undefined` explicitly
+ * for the real (default) timers.
+ */
+export type TestClientOptions = Partial<ImClientOptions> & { timers?: ImTimers };
+
+export function clientOptions(overrides: TestClientOptions = {}): ImClientOptions {
+  const { timers, ...rest } = overrides;
+  const options = publicClientOptions(rest);
+  if ('timers' in overrides && timers === undefined) return options;
+  return withRepairTimers(options, timers ?? new ManualTimers());
+}
+
+function publicClientOptions(overrides: Partial<ImClientOptions>): ImClientOptions {
   return {
     endpoint: 'wss://im.test',
     appId: 'demo',
@@ -120,8 +134,6 @@ export function clientOptions(overrides: Partial<ImClientOptions> = {}): ImClien
     // waiting out a timer. The debounce itself is covered separately.
     cursorFlushIntervalMs: 0,
     random: () => 0,
-    // The repair retry runs on a clock only a test moves (see ManualTimers).
-    timers: new ManualTimers(),
     ...overrides,
   };
 }
@@ -148,7 +160,7 @@ export interface OpenedClient {
  * drive the paging itself.
  */
 export async function openClient(
-  overrides: Partial<ImClientOptions> = {},
+  overrides: TestClientOptions = {},
   resume: unknown = { conversations: [], gapsFrom: {}, hasMore: false },
 ): Promise<OpenedClient> {
   const client = new ImClient(clientOptions(overrides));

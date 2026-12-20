@@ -319,6 +319,11 @@ export interface ImCursorsOptions {
   onError?: (error: ImError) => void;
 }
 
+/** A failed cursor write is retried after `flushIntervalMs`, or this when the debounce is off. */
+const WRITE_RETRY_FLOOR_MS = 1_000;
+/** …doubling per consecutive failure, to this. */
+const WRITE_RETRY_MAX_MS = 30_000;
+
 /**
  * Holds both cursors for every conversation and owns the write-through to the store.
  *
@@ -357,6 +362,8 @@ export class ImCursors {
 
   private dirty = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
+  /** Consecutive failed writes; drives the retry backoff in {@link scheduleWriteRetry}. */
+  private failedWrites = 0;
   private writes: Promise<void> = Promise.resolve();
 
   private loaded = false;
@@ -526,11 +533,13 @@ export class ImCursors {
       }
 
       for (const [conversationId, seq] of Object.entries(snapshot.convSeqs)) {
-        this.committed.set(conversationId, seq);
-        this.delivered.set(conversationId, seq);
+        // `max`, not overwrite: a commit made before the first connect (an app re-deriving its
+        // cursors from its own database) is the newer fact, and commits are monotonic.
+        this.committed.set(conversationId, Math.max(seq, this.committed.get(conversationId) ?? seq));
+        this.delivered.set(conversationId, Math.max(seq, this.delivered.get(conversationId) ?? seq));
       }
       this.conversationCursorValue = snapshot.conversationCursor;
-      this.restoredCount = this.committed.size;
+      this.restoredCount = Object.keys(snapshot.convSeqs).length;
     } catch (error) {
       this.failed = true;
       this.restoredCount = 0;
@@ -645,7 +654,21 @@ export class ImCursors {
     if (seq <= this.committedSeq(conversationId)) return;
 
     const mark = this.markOf(conversationId);
-    if (mark === undefined || seq > mark) {
+    if (mark === undefined) {
+      // No record at all — no snapshot entry, nothing received by this process. There is no mark
+      // for the commit to be above and no hole the SDK knows of, so it establishes the position the
+      // way an adoption does (§5.2(4)). Holding it instead let the resume run treat the
+      // conversation as first sight, adopt the server's `maxSeq` and drop the held commit: an app
+      // re-deriving its cursors from its own database before `connect()` lost everything between
+      // its position and `maxSeq` for good.
+      // 没有任何记录的会话：commit 直接确立位置（像一次采纳），不挂起——挂起会让恢复流程把它当首见、采纳 maxSeq，中间一段永久丢。
+      this.committed.set(conversationId, seq);
+      if (seq > this.deliveredSeq(conversationId)) this.delivered.set(conversationId, seq);
+      this.pendingCommits.delete(conversationId);
+      this.schedule();
+      return;
+    }
+    if (seq > mark) {
       if (seq > this.pendingCommitSeq(conversationId)) this.pendingCommits.set(conversationId, seq);
       return;
     }
@@ -765,6 +788,22 @@ export class ImCursors {
   }
 
   /**
+   * After a failed write: try again after `flushIntervalMs` (1 s when that is 0), doubling per
+   * consecutive failure to 30 s, until a write succeeds. Shares the debounce timer — a pending one
+   * already covers it — and is `unref`'d, so it never keeps a host process alive on its own.
+   */
+  private scheduleWriteRetry(): void {
+    if (this.failed || this.timer) return;
+    const base = this.flushIntervalMs > 0 ? this.flushIntervalMs : WRITE_RETRY_FLOOR_MS;
+    const delay = Math.min(WRITE_RETRY_MAX_MS, base * 2 ** Math.min(this.failedWrites - 1, 16));
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.enqueueWrite();
+    }, delay);
+    (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  /**
    * Writes are serialised through one chain, so two flushes racing cannot land out of order and
    * leave the older snapshot on disk.
    */
@@ -781,10 +820,17 @@ export class ImCursors {
 
     try {
       await this.store.save(snapshot);
+      this.failedWrites = 0;
     } catch (error) {
-      // Leave it dirty so the next flush retries, and say so — a store that silently stopped
-      // saving looks exactly like one that is working until the next cold start.
+      // Leave it dirty, retry on a timer of its own, and say so — a store that silently stopped
+      // saving looks exactly like one that is working until the next cold start. "The next flush
+      // retries" is not enough: a live first-sight adoption (§5.5) may be the only write for a long
+      // time, and a process killed before any other write cold-starts with no entry, adopts a newer
+      // `maxSeq`, and loses what landed in between.
+      // 写失败：保持待写、自己安排重试（不等下一次无关的写），并照样报出。
       this.dirty = true;
+      this.failedWrites++;
+      this.scheduleWriteRetry();
       this.onError(
         new ImError(
           1000,

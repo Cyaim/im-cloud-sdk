@@ -1,7 +1,6 @@
 export {
   ImClient,
   type ImClientOptions,
-  type ImTimers,
   type ConversationReloadListener,
   type EventListener,
   type MessageListener,
@@ -68,6 +67,7 @@ export {
   REPAIR_RETRY_MAX_MS,
   fullJitterCeiling,
   fullJitterDelay,
+  repairRetryBase,
   repairRetryDelay,
 } from './backoff.js';
 
