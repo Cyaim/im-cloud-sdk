@@ -72,3 +72,35 @@ class FullJitterBackoff {
     return Duration(microseconds: (_random.nextDouble() * ceilingMicros).floor());
   }
 }
+
+/// Same-connection gap-repair retry (CONTRACT §5.10) — a different schedule from the reconnect one
+/// above, on purpose: the reconnect spreads a whole fleet across a node coming back up, while this
+/// retries one conversation's `msg.sync` on a socket that is still open. 1 s, doubling, base pinned
+/// at 30 s, ±20 % jitter around the base.
+///
+/// 同连接补洞重试（契约 §5.10）：1 秒起、每次翻倍、基数封顶 30 秒、围绕基数 ±20% 抖动——与重连的全抖动不是一套。
+const Duration repairRetryFirst = Duration(seconds: 1);
+
+/// The base never doubles past this; jitter is applied around it, so a single wait can reach 36 s.
+const Duration repairRetryCeiling = Duration(seconds: 30);
+
+/// ±20 %: a draw is uniform in `base × [0.8, 1.2]`.
+const double repairRetryJitter = 0.2;
+
+/// The un-jittered base for the 1-based [attempt]-th retry: 1, 2, 4, 8, 16, then 30 s for good.
+Duration repairRetryBase(int attempt) {
+  // Exponent clamped before it is used, so a conversation that fails for an hour cannot overflow it.
+  final int doublings = attempt - 1 < 0 ? 0 : (attempt - 1 > 5 ? 5 : attempt - 1);
+  final int micros = repairRetryFirst.inMicroseconds * (1 << doublings);
+  return micros >= repairRetryCeiling.inMicroseconds
+      ? repairRetryCeiling
+      : Duration(microseconds: micros);
+}
+
+/// Delay before the 1-based [attempt]-th retry of a failed repair: the base × [0.8, 1.2], [random]
+/// drawing from `[0, 1)`. Jitter is applied around the capped base, so a single wait at the
+/// ceiling is 24–36 s (CONTRACT §5.10).
+Duration repairRetryDelay(int attempt, double Function() random) {
+  final double factor = 1 - repairRetryJitter + 2 * repairRetryJitter * random();
+  return Duration(microseconds: (repairRetryBase(attempt).inMicroseconds * factor).round());
+}

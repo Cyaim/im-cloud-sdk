@@ -11,21 +11,24 @@ import 'logging.dart';
 ///
 /// - **`deliveredSeq`** — highest seq handed to the application *in this process*. In memory only.
 ///   Drives gap detection and duplicate suppression.
-/// - **`committedSeq`** — highest seq the application has said it durably stored. Written through
-///   to the [ImCursorStore], and the only value ever reported in `convSeqs`.
-/// - **received mark** — highest seq this process received *contiguously*. In memory only, never
-///   reported, never reset on reconnect; the baseline for a conversation that was never committed.
+/// - **`committedSeq`** — highest seq the application has said it durably stored, or the SDK's own
+///   adoption value, and never above the mark. Written through to the [ImCursorStore], and the only
+///   value ever reported in `convSeqs`.
+/// - **the mark** (contiguous received mark) — highest seq this process received *contiguously*.
+///   In memory only, never reported, never reset on reconnect.
 ///
 /// Invariants, enforced here rather than at each call site:
 ///
 /// 1. `committedSeq <= deliveredSeq`, always.
-/// 2. Before every `conn.sync`, [resetDeliveredToCommitted] runs. Without it, redelivered messages
-///    are dropped as duplicates by the very cursor that was too far ahead.
+/// 2. Before every `conn.sync`, [resetDeliveredToBaseline] runs: `deliveredSeq := max(committedSeq,
+///    mark)` for every conversation (CONTRACT §5.2(2), rule A).
 /// 3. [convSeqs] is built from `committedSeq`, never from `deliveredSeq`.
+/// 4. `committedSeq <= mark`: a commit above the mark is held and lands, whole, when the mark
+///    reaches it (§5.2(4), rule E).
 ///
 /// Delivery is therefore **at-least-once**, and the application must be idempotent on `messageId`.
 ///
-/// 两个游标：deliveredSeq 只在内存里，committedSeq 由应用确认落库后写入存储；
+/// 两个游标：deliveredSeq 只在内存里，committedSeq 由应用确认落库后写入存储、且不越过 mark；
 /// 上报给 conn.sync 的永远是后者。因此投递是至少一次，应用需按 messageId 幂等。
 class ImCursors {
   ImCursors(
@@ -35,6 +38,12 @@ class ImCursors {
     void Function(String message)? onWarning,
   })  : _debounce = debounce,
         _warn = onWarning ?? defaultImLogger;
+
+  /// After a failed write the retry starts here when the debounce is off (CONTRACT §5.5).
+  static const Duration _writeRetryFloor = Duration(seconds: 1);
+
+  /// …and doubles per consecutive failure up to this.
+  static const Duration _writeRetryCeiling = Duration(seconds: 30);
 
   final ImCursorStore store;
 
@@ -57,26 +66,43 @@ class ImCursors {
   /// 丢一次去抖后的 commit = 一条重复投递；丢一次 adopt = 永久静默丢消息。
   final Duration _debounce;
 
-  // All three maps are only ever touched synchronously from this isolate's event loop — no method
-  // here awaits between reading one and writing another — so they share the one guard Dart has:
-  // a reset and the read of the received mark cannot interleave with a delivery.
+  // All maps are only ever touched synchronously from this isolate's event loop — no method here
+  // awaits between reading one and writing another — so they share the one guard Dart has: a reset
+  // and the read of the mark cannot interleave with a delivery.
   final Map<String, int> _delivered = <String, int>{};
   final Map<String, int> _committed = <String, int>{};
 
   /// What this process has received, per conversation, as a **contiguous** high-water mark. Memory
   /// only: never written to the store, never reported in [convSeqs], and — unlike `_delivered` —
-  /// never cleared by [resetDeliveredToCommitted]. It is the baseline for a conversation the
-  /// application has been shown but has never committed (see [knows], CONTRACT §5.2).
+  /// never cleared by [resetDeliveredToBaseline] (CONTRACT §5.2(2)).
   ///
-  /// 本进程已收到的连续高水位：只在内存、不写存储、不进 convSeqs，也不被重连的重置清掉。
-  /// 它是「收到过但从未提交」的会话在重连时的基线。
+  /// 本进程已收到的连续高水位（mark）：只在内存、不写存储、不进 convSeqs，也不被重连的重置清掉。
   final Map<String, int> _received = <String, int>{};
+
+  /// Commits the application asked for above the mark, waiting for it (CONTRACT §5.2(4)).
+  final Map<String, int> _pendingCommits = <String, int>{};
 
   int _conversationCursor = 0;
   bool _loaded = false;
+
+  /// True once [load] has *finished* — read, rejected as foreign, or failed. Distinct from
+  /// [_loaded], which is set as load begins. Nothing is written before this: a commit made before
+  /// the first connect would otherwise write a snapshot holding only that one entry over every other
+  /// conversation's stored position (CONTRACT §5.2(4)).
+  /// 加载结束之前不写存储：否则连接前的一次 commit 会用只含它一条的快照盖掉存储里其它会话的位置。
+  bool _loadSettled = false;
+
+  /// Set by [dispose]: a failed write is no longer retried on a timer. An instance that has been
+  /// disconnected or logged out must not keep writing its old snapshot over what a newer instance on
+  /// the same store wrote since (CONTRACT §5.5). Cleared by [resumeWriteRetries] on the next connect.
+  /// 实例断开 / 登出 / 释放之后，写失败不再自己重试——旧实例的迟到重试会把旧快照盖到新实例写的内容上。
+  bool _writeRetriesStopped = false;
   bool _loadFailed = false;
   bool _foreignScopeRejected = false;
   bool _dirty = false;
+  int _failedWrites = 0;
+
+  /// The debounce timer, and after a failed write the retry timer — one at a time.
   Timer? _debounceTimer;
   Future<void> _writing = Future<void>.value();
 
@@ -125,11 +151,29 @@ class ImCursors {
   /// reconnect. Zero when this process has received nothing contiguous for the conversation.
   int receivedOf(String conversationId) => _received[conversationId] ?? 0;
 
-  /// The position a reconnect resumes this conversation from: `committedSeq` once the application
-  /// has committed anything, otherwise what this process received contiguously (CONTRACT §5.2).
+  /// Where the mark stands, or `null` when there is no record at all.
+  ///
+  /// Its own value, else the committed position (an entry of zero included — an adoption at zero
+  /// means "everything from 1 is owed"), else nothing. "No record" and "a record of 0" are different
+  /// answers and must not collapse into one default of 0 (CONTRACT §5.2(2)): with no record the
+  /// first seq received starts the mark, with a record of 0 only seq 1 can move it.
+  int? markOf(String conversationId) => _received[conversationId] ?? _committed[conversationId];
+
+  /// A commit the application asked for that is still waiting for the mark (§5.2(4)); 0 if none.
+  int pendingCommitOf(String conversationId) => _pendingCommits[conversationId] ?? 0;
+
+  /// The position a reconnect resumes this conversation from, for **every** conversation:
+  /// `max(committedSeq, mark)` (CONTRACT §5.2(2), rule A). Within one process, what was handed over
+  /// is not handed over again merely because the socket reconnected; a cold start has no mark
+  /// beyond the snapshot entry, so there it is `committedSeq` and everything uncommitted is
+  /// replayed.
+  ///
+  /// 所有会话的重连基线都是 max(committedSeq, mark)：同一进程内交给过应用的不因重连再交一次；
+  /// 冷启动没有 mark，基线就是 committedSeq。
   int baselineOf(String conversationId) {
     final int committed = committedOf(conversationId);
-    return committed > 0 ? committed : receivedOf(conversationId);
+    final int mark = markOf(conversationId) ?? 0;
+    return committed > mark ? committed : mark;
   }
 
   /// Whether this conversation is *not* first sight — the exact question the adoption branch asks
@@ -141,16 +185,15 @@ class ImCursors {
   /// `maxSeq` and silently drops everything that landed while the socket was down — measured on a
   /// rolling gateway restart as 151 sent / 150 received, seq 76 missing for good.
   ///
-  /// Being known is only half of it: such a conversation has no `convSeqs` entry (or a zero one),
-  /// and the server only reports a gap for a position above zero — so the resume run computes that
-  /// conversation's repair range itself, from [baselineOf]. Without that it would be neither
-  /// adopted nor repaired.
+  /// A known conversation's repair range is computed by the resume run itself, from [baselineOf]
+  /// — `ConnController.Sync` diffs against `committedSeq`, and only for a position above zero, so
+  /// its `gapsFrom` is either absent or too low.
   ///
   /// False is what triggers adoption, so it must never be true for a conversation the store failed
   /// to tell us about — which is why [loadFailed] blocks adoption outright instead of relying on
   /// this.
   bool knows(String conversationId) =>
-      _committed.containsKey(conversationId) || receivedOf(conversationId) > 0;
+      _committed.containsKey(conversationId) || _received.containsKey(conversationId);
 
   /// Reads the store exactly once. Rethrows whatever the store threw, after marking the session
   /// frozen, so the caller can surface it to the application.
@@ -183,42 +226,54 @@ class ImCursors {
           "starting clean rather than replaying another account's position. Key the store per "
           'account with ImCursorScope.storageKey. See sdk/CONTRACT.md §5.3.',
         );
+        _settleLoad();
         return;
       }
 
-      _committed
-        ..clear()
-        ..addAll(loaded.convSeqs);
-      _delivered
-        ..clear()
-        ..addAll(loaded.convSeqs);
+      // `max`, not overwrite: a commit made before the first connect (an app re-deriving its
+      // cursors from its own database) is the newer fact, and commits are monotonic (§5.2(4)).
+      // 取 max 而不是覆盖：连接之前的 commit 是更新的事实，不被快照压低。
+      for (final MapEntry<String, int> entry in loaded.convSeqs.entries) {
+        final int seq = entry.value;
+        final int committed = _committed[entry.key] ?? seq;
+        final int delivered = _delivered[entry.key] ?? seq;
+        _committed[entry.key] = committed > seq ? committed : seq;
+        _delivered[entry.key] = delivered > seq ? delivered : seq;
+      }
       _conversationCursor = loaded.conversationCursor;
+      _settleLoad();
     } catch (_) {
       _loadFailed = true;
+      _settleLoad();
       rethrow;
     }
   }
 
-  /// §5.2(2). Runs before every `conn.sync`, including the first.
+  /// Load is over: whatever changed before it (a commit before the first connect) is now merged
+  /// with the snapshot, and is written at once.
+  void _settleLoad() {
+    _loadSettled = true;
+    if (_dirty) unawaited(flush());
+  }
+
+  /// `deliveredSeq := max(committedSeq, mark)`, for **every** conversation (CONTRACT §5.2(2), rule
+  /// A). Runs before every `conn.sync`, including the first.
   ///
-  /// A message delivered to the application but never committed — the app was mid-write, or
-  /// crashed, or simply had not got to it — must be delivered again. Leaving `deliveredSeq` where
-  /// it was makes the redelivery look like a duplicate and drops it, which turns at-least-once
-  /// into at-most-once at exactly the moment at-least-once was the point.
+  /// Without it the repaired messages are dropped as duplicates by the very cursor that was too far
+  /// ahead: the live path can carry `deliveredSeq` past a hole whose repair failed, and the repair
+  /// of that hole after the reconnect would be thrown away as "already seen".
   ///
-  /// A conversation the application has never committed (no snapshot entry, or a zero one) resets
-  /// to [receivedOf] instead: it has no committed position to go back to, and going back to zero
-  /// would let the first live message after the reconnect skip gap detection altogether.
-  /// Conversations that have committed keep the at-least-once redelivery of everything past
-  /// `committedSeq`.
-  void resetDeliveredToCommitted() {
-    _delivered
-      ..clear()
-      ..addAll(_committed);
-    for (final MapEntry<String, int> entry in _received.entries) {
-      if (committedOf(entry.key) <= 0 && entry.value > 0) {
-        _delivered[entry.key] = entry.value;
-      }
+  /// The baseline is the mark and not `committedSeq` for a committed conversation too: going back
+  /// to the commit would hand over again, on every reconnect, everything shown but not yet
+  /// committed. Going back to the mark (never past a hole) costs nothing in safety: what lies below
+  /// it was handed over, and only `commit` decides what a cold start replays.
+  ///
+  /// 重连前把 deliveredSeq 重置到 max(committedSeq, mark)，对所有会话都一样。
+  void resetDeliveredToBaseline() {
+    final Set<String> known = <String>{..._committed.keys, ..._received.keys};
+    _delivered.clear();
+    for (final String conversationId in known) {
+      _delivered[conversationId] = baselineOf(conversationId);
     }
   }
 
@@ -235,33 +290,16 @@ class ImCursors {
   /// leaves the mark where it is.
   void markRangeReceived(String conversationId, int fromSeq, int throughSeq) {
     if (throughSeq <= 0 || throughSeq < fromSeq) return;
-    final int? base = _receivedBase(conversationId);
+    final int? base = markOf(conversationId);
     if (base == null) return;
-    if (fromSeq <= base + 1 && throughSeq > base) _received[conversationId] = throughSeq;
-  }
-
-  /// The seq at or below which a message a **repair** returned is a duplicate.
-  ///
-  /// `deliveredSeq` for a conversation that has committed — unchanged. For one that never has, the
-  /// lower of `deliveredSeq` and the received mark (0 when there is none): `deliveredSeq` can sit
-  /// above a hole there (our own send's seq is marked delivered; and while `deliveredSeq` is 0 the
-  /// live path does no gap detection, so any live message pushes it up), and judging the repair by
-  /// it would drop exactly the seqs the repair was asked for — after which the window's
-  /// full answer moves the mark past them for good. Something in `(mark, deliveredSeq]` the
-  /// application already had arrives once more, which is at-least-once doing its job.
-  ///
-  /// 从未提交的会话，补洞返回的消息按「是否在连续已收到范围内」判重，而不是按已送达判重。
-  int repairFloorOf(String conversationId) {
-    final int delivered = deliveredOf(conversationId);
-    if (committedOf(conversationId) > 0) return delivered;
-    // Handed over when above either: `seq > deliveredSeq || seq > receivedSeq`. No mark counts as
-    // 0 *here* — this is only the duplicate floor, not the mark's base (that one stays nullable in
-    // [_receivedBase]). Falling back to deliveredSeq instead loses messages: a snapshot entry of 0
-    // whose first live seq was not 1 has no mark, a reconnect resets deliveredSeq to 0, any live
-    // message during the conn.sync round trip pushes it up unchecked, and the repair of 1..N would
-    // then be dropped whole while the window's full answer moves the mark past it.
-    final int received = _received[conversationId] ?? 0;
-    return received < delivered ? received : delivered;
+    if (fromSeq <= base + 1 && throughSeq > base) {
+      _received[conversationId] = throughSeq;
+      // Everything up to the new mark was handed over or is hidden from this user, so the delivered
+      // position is at least there — keeps `mark <= deliveredSeq`, and with it the commit the mark
+      // now allows within `committedSeq <= deliveredSeq` (invariants 1 and 4).
+      if (throughSeq > deliveredOf(conversationId)) _delivered[conversationId] = throughSeq;
+      _applyPendingCommit(conversationId);
+    }
   }
 
   /// Forgets the received marks — and only them. For a session that is ending (logout): the marks
@@ -269,26 +307,22 @@ class ImCursors {
   /// conversation look known to whoever connects next.
   void forgetReceived() => _received.clear();
 
-  /// Where the contiguous mark currently stands: its own value, else the committed position (an
-  /// entry of zero included — an adoption at zero means "everything from 1 is owed"), else nothing.
-  ///
-  /// Nullable on purpose. "No record" and "a record of 0" are different answers and must not
-  /// collapse into one default of 0: with no record the first seq received starts the mark, with a
-  /// record of 0 only seq 1 can move it.
-  int? _receivedBase(String conversationId) =>
-      _received[conversationId] ?? _committed[conversationId];
-
   void _noteReceived(String conversationId, int seq) {
-    final int? base = _receivedBase(conversationId);
+    final int? base = markOf(conversationId);
     if (base == null) {
-      // First seq this process has for a conversation it holds no position in: that is where the
-      // mark starts. Whatever came before it was never shown here, exactly as with an adoption.
+      // First seq this process has for a conversation it holds no position in (only reachable when
+      // the store is unusable, so there was no live first-sight adoption): that is where the mark
+      // starts. Whatever came before it was never shown here, exactly as with an adoption.
       _received[conversationId] = seq;
+      _applyPendingCommit(conversationId);
       return;
     }
     // Contiguous only. A seq past a hole does not move the mark — taking the maximum would step
     // over the hole, and the next reconnect would resume from beyond a message nobody received.
-    if (seq == base + 1) _received[conversationId] = seq;
+    if (seq == base + 1) {
+      _received[conversationId] = seq;
+      _applyPendingCommit(conversationId);
+    }
   }
 
   /// `received := max(received, seq)` — for a position the SDK itself declared the conversation
@@ -302,44 +336,101 @@ class ImCursors {
   /// rather than an error, so an app re-deriving cursors from its own database can call this in
   /// any order.
   ///
+  /// **Never past the mark** (CONTRACT §5.2(4), rule E). A commit above it is remembered and lands,
+  /// whole, when the mark reaches it; until then the stored and reported value does not move at
+  /// all — not even partway up to the mark. Without this: a repair fails, the messages above the
+  /// hole are handed over and committed, the process dies before the hole is repaired, and the
+  /// next cold start reports a position above the hole. Nothing can ask for it again.
+  ///
+  /// A commit for a conversation with **no record at all** (no snapshot entry, nothing received —
+  /// say, before the first `connect()`) establishes the position, the way an adoption does.
+  ///
   /// The SDK never calls this on its own from the fact that a listener returned. A callback
   /// returning means the message reached the app's *memory*, which is precisely the state a crash
   /// loses; inferring durability from it is how you get a cursor that is confidently wrong.
-  /// The one exception is [adopt], where the application has nothing to store.
+  ///
+  /// 提交不越过洞：高于 mark 的提交先记下，mark 追上之后整笔落下；没有任何记录的会话直接确立位置。
   Future<void> commit(String conversationId, int seq) {
-    if (seq <= (_committed[conversationId] ?? 0)) return Future<void>.value();
+    if (seq <= 0) return Future<void>.value();
+    if (seq <= committedOf(conversationId)) return Future<void>.value();
+
+    final int? mark = markOf(conversationId);
+    if (mark == null) {
+      // No record at all — no snapshot entry, nothing received by this process. There is no mark
+      // for the commit to be above and no hole the SDK knows of, so it establishes the position the
+      // way an adoption does (§5.2(4)). Holding it instead lets the resume run treat the
+      // conversation as first sight, adopt the server's `maxSeq` and drop everything between.
+      // 没有任何记录的会话：commit 直接确立位置（像一次采纳），不挂起。
+      _committed[conversationId] = seq;
+      if (seq > deliveredOf(conversationId)) _delivered[conversationId] = seq;
+      _pendingCommits.remove(conversationId);
+      return _scheduleSave();
+    }
+
+    if (seq > mark) {
+      if (seq > pendingCommitOf(conversationId)) _pendingCommits[conversationId] = seq;
+      return Future<void>.value();
+    }
 
     _committed[conversationId] = seq;
-    markDelivered(conversationId, seq);
+    if (seq >= pendingCommitOf(conversationId)) _pendingCommits.remove(conversationId);
     return _scheduleSave();
   }
 
-  /// A declined repair (§5.6 step 5): the range up to [seq] is handed to the application as
-  /// "reload", not as a hole to resume from, so the received mark moves with the commit.
-  Future<void> skipTo(String conversationId, int seq) {
-    if (seq > 0) _liftReceived(conversationId, seq);
-    return commit(conversationId, seq);
+  /// The mark moved: a held commit it now covers lands, whole (§5.2(4)).
+  void _applyPendingCommit(String conversationId) {
+    final int? pending = _pendingCommits[conversationId];
+    if (pending == null) return;
+    final int? mark = markOf(conversationId);
+    if (mark == null || pending > mark) return;
+
+    _pendingCommits.remove(conversationId);
+    if (pending <= committedOf(conversationId)) return;
+    _committed[conversationId] = pending;
+    unawaited(_scheduleSave());
   }
 
-  /// First sight of a conversation: take the server's `maxSeq` as both cursors rather than
-  /// replaying a whole history into a UI that has never shown it.
+  /// A gap too wide to backfill, or a repair the server refused for good (§5.6 steps 5 and 9):
+  /// both cursors and the mark to [seq]. The range is handed to the application as "reload", not
+  /// as a hole to resume from.
+  Future<void> skipTo(String conversationId, int seq) {
+    if (seq <= 0) return Future<void>.value();
+
+    if (seq > deliveredOf(conversationId)) _delivered[conversationId] = seq;
+    _liftReceived(conversationId, seq);
+    Future<void> saved = Future<void>.value();
+    if (seq > committedOf(conversationId)) {
+      _committed[conversationId] = seq;
+      saved = _scheduleSave();
+    }
+    _applyPendingCommit(conversationId);
+    return saved;
+  }
+
+  /// First sight of a conversation: take [seq] as both cursors rather than replaying a whole
+  /// history into a UI that has never shown it — the server's `maxSeq` on the resume path, `seq − 1`
+  /// on the live path (§5.5).
   ///
   /// Adoption is a commit the SDK makes on the application's behalf, and **its write must not be
-  /// debounced** — the caller flushes before requesting the next `conn.sync` page. A lost adoption
-  /// write means the next cold start sees no entry, adopts a *newer* `maxSeq`, and silently drops
-  /// everything in between: the original bug, re-created by the optimisation.
+  /// debounced** — the caller flushes before requesting the next `conn.sync` page, or before the
+  /// live message is handed over. A lost adoption write means the next cold start sees no entry,
+  /// adopts a *newer* `maxSeq`, and silently drops everything in between: the original bug,
+  /// re-created by the optimisation.
   void adopt(String conversationId, int seq) {
     if (_loadFailed) return;
 
-    _committed[conversationId] = seq;
-    _delivered[conversationId] = seq;
+    final int position = seq < 0 ? 0 : seq;
+    _committed[conversationId] = position;
+    _delivered[conversationId] = position;
     // Everything up to the adopted position counts as received: it is the contiguous base from
     // here. An adoption at zero leaves a mark of 0, so seq 1 is still owed.
-    _liftReceived(conversationId, seq);
+    _liftReceived(conversationId, position);
+    _applyPendingCommit(conversationId);
     _dirty = true;
   }
 
-  /// §5.6 step 8. Only ever called after a `conn.sync` run reached `hasMore == false`.
+  /// §5.6 step 8. Only ever called after a `conn.sync` run reached `hasMore == false` with every
+  /// repair it started settled.
   ///
   /// Monotonic for the same reason [commit] is: an interrupted run must leave this untouched, and
   /// "untouched" has to survive a later run that saw fewer conversations.
@@ -359,11 +450,16 @@ class ImCursors {
   Future<void> flush() {
     _debounceTimer?.cancel();
     _debounceTimer = null;
-    if (!_dirty) return _writing;
+    // Before the store has been read, memory holds only what changed since construction; writing
+    // that would erase every other stored entry. It stays dirty and [load] writes it once merged.
+    if (!_dirty || !_loadSettled) return _writing;
 
     _dirty = false;
     final ImCursorSnapshot pending = snapshot;
-    _writing = _writing.then((_) => store.save(pending)).catchError(_reportSaveError);
+    _writing = _writing.then((_) => store.save(pending)).then(
+          (_) => _failedWrites = 0,
+          onError: _onWriteFailed,
+        );
     return _writing;
   }
 
@@ -375,26 +471,65 @@ class ImCursors {
     _delivered.clear();
     _committed.clear();
     _received.clear();
+    _pendingCommits.clear();
     _conversationCursor = 0;
     _dirty = false;
 
     _writing =
         // Stamped, like every other write: a cleared store still belongs to this account, and an
         // unstamped empty snapshot would be adopted by the next account to sign in on this device.
-        _writing
-            .then((_) => store.save(ImCursorSnapshot(scope: scope.key)))
-            .catchError(_reportSaveError);
+        _writing.then((_) => store.save(ImCursorSnapshot(scope: scope.key))).then(
+              (_) => _failedWrites = 0,
+              onError: _onWriteFailed,
+            );
     return _writing;
   }
 
+  /// Stops the debounce / write-retry timer, and stops a failed write from being retried on a
+  /// timer until [resumeWriteRetries]. Does not write — [flush] first if the state matters; that
+  /// flush is still attempted, and still reported if it fails. A pending change stays dirty, so the
+  /// next flush (before the next `conn.sync`) still writes it.
   void dispose() {
+    _writeRetriesStopped = true;
     _debounceTimer?.cancel();
     _debounceTimer = null;
   }
 
-  /// A save that failed must not become an unhandled async error — nothing is awaiting a debounced
-  /// write — and must not stop the next one being attempted.
-  void _reportSaveError(Object error) => onSaveError?.call(error);
+  /// The client is connecting again after [dispose]: a failed write is retried on a timer again.
+  void resumeWriteRetries() => _writeRetriesStopped = false;
+
+  /// A failed write: leave it pending, retry on a timer of its own, and say so (CONTRACT §5.5).
+  ///
+  /// A store that silently stopped saving looks exactly like one that is working until the next
+  /// cold start. "The next flush retries" is not enough: a live first-sight adoption may be the only
+  /// write for a long time, and a process killed before any other write cold-starts with no entry,
+  /// adopts a newer `maxSeq`, and loses what landed in between. It must not become an unhandled
+  /// async error either — nothing is awaiting a debounced write.
+  ///
+  /// 写失败：保持待写、自己安排重试（不等下一次无关的写），并照样报出。
+  void _onWriteFailed(Object error) {
+    _dirty = true;
+    _failedWrites++;
+    _scheduleWriteRetry();
+    onSaveError?.call(error);
+  }
+
+  /// After [_failedWrites] consecutive failures: the debounce interval (1 s when it is off),
+  /// doubling per failure, capped at 30 s. Shares the debounce timer — a pending one already
+  /// covers it.
+  void _scheduleWriteRetry() {
+    if (_writeRetriesStopped || _debounceTimer != null) return;
+    final Duration base = _debounce > Duration.zero ? _debounce : _writeRetryFloor;
+    final int doublings = _failedWrites - 1 > 16 ? 16 : _failedWrites - 1;
+    final int micros = base.inMicroseconds * (1 << doublings);
+    final Duration delay = micros >= _writeRetryCeiling.inMicroseconds
+        ? _writeRetryCeiling
+        : Duration(microseconds: micros);
+    _debounceTimer = Timer(delay, () {
+      _debounceTimer = null;
+      unawaited(flush());
+    });
+  }
 
   Future<void> _scheduleSave() {
     _dirty = true;

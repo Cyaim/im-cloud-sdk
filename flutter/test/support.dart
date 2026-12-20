@@ -161,11 +161,14 @@ class FakeSilence extends FakeReply {
 
 /// One request the client sent.
 class FakeRequest {
-  FakeRequest(this.id, this.target, this.body);
+  FakeRequest(this.id, this.target, this.body, [this.socket]);
 
   final String id;
   final String target;
   final Map<String, dynamic> body;
+
+  /// The socket it was written on.
+  final FakeSocket? socket;
 
   @override
   String toString() => '$target $body';
@@ -192,6 +195,11 @@ class FakeGateway {
 
   List<FakeRequest> requestsTo(String target) =>
       requests.where((FakeRequest r) => r.target == target).toList(growable: false);
+
+  /// Requests to [target] written on [socket] only.
+  List<FakeRequest> requestsOn(FakeSocket socket, String target) => requests
+      .where((FakeRequest r) => r.target == target && identical(r.socket, socket))
+      .toList(growable: false);
 
   List<String> get targets => requests.map((FakeRequest r) => r.target).toList(growable: false);
 
@@ -227,6 +235,7 @@ class FakeGateway {
       frame['id'] as String,
       frame['target'] as String,
       (frame['body'] as Map<String, dynamic>?) ?? <String, dynamic>{},
+      source,
     );
 
     requests.add(request);
@@ -285,15 +294,22 @@ class RecordingCursorStore implements ImCursorStore {
   RecordingCursorStore({
     ImCursorSnapshot? initial,
     this.failLoad = false,
+    this.failSave,
   }) : _snapshot = initial ?? ImCursorSnapshot.empty;
 
   /// Makes [load] throw, which must freeze every cursor rather than look like a fresh install.
   final bool failLoad;
 
+  /// When it answers true for a snapshot, that [save] throws and nothing is stored or recorded.
+  bool Function(ImCursorSnapshot snapshot)? failSave;
+
   ImCursorSnapshot _snapshot;
 
-  /// Every snapshot handed to [save], in order.
+  /// Every snapshot handed to [save] that was stored, in order. A failed save is not in here.
   final List<ImCursorSnapshot> writes = <ImCursorSnapshot>[];
+
+  /// Every call to [save], failed or not.
+  int saveAttempts = 0;
 
   int loads = 0;
 
@@ -308,9 +324,108 @@ class RecordingCursorStore implements ImCursorStore {
 
   @override
   Future<void> save(ImCursorSnapshot snapshot) async {
+    saveAttempts++;
+    if (failSave?.call(snapshot) ?? false) throw StateError('disk full');
     writes.add(snapshot);
     _snapshot = snapshot;
   }
+}
+
+/// Virtual time for the client's own timers — the same-connection repair retry, the cursor-write
+/// retry, the reconnect backoff — built on a [Zone], which is what `fake_async` is built on too.
+///
+/// A client constructed and connected inside [run] creates its timers here, and none fires until
+/// [advance] moves the clock. The test body itself stays outside the zone, so [pumpUntil] and
+/// [settle] keep running on real time. Zero-length timers and periodic ones (the heartbeat) go to
+/// the real event loop: the first are how microtask-ish work is deferred, the second is never
+/// what a test here is about.
+///
+/// 基于 Zone 的虚拟时间（fake_async 也是这么实现的）：在 [run] 里构造并连接的客户端，其定时器都挂在这里，
+/// 只有 [advance] 才会触发；测试主体留在区外，pumpUntil/settle 仍走真实时间。零时长与周期定时器（心跳）交给真实事件循环。
+class FakeClock {
+  FakeClock() {
+    zone = Zone.current.fork(
+      specification: ZoneSpecification(
+        createTimer: (Zone self, ZoneDelegate parent, Zone zone, Duration duration,
+            void Function() callback) {
+          if (duration <= Duration.zero) return parent.createTimer(zone, duration, callback);
+          final _FakeTimer timer = _FakeTimer(this, _now + duration, duration, callback);
+          _timers.add(timer);
+          return timer;
+        },
+        createPeriodicTimer: (Zone self, ZoneDelegate parent, Zone zone, Duration period,
+                void Function(Timer) callback) =>
+            parent.createPeriodicTimer(zone, period, callback),
+      ),
+    );
+  }
+
+  late final Zone zone;
+  Duration _now = Duration.zero;
+  final List<_FakeTimer> _timers = <_FakeTimer>[];
+
+  /// Runs [body] in the clock's zone: whatever timers it (and everything it schedules) creates are
+  /// virtual.
+  T run<T>(T Function() body) => zone.run(body);
+
+  /// Clients on this clock are built with [requestTimeout] (see [optionsFor]): a request timeout
+  /// is a virtual timer too, one per request in flight, and the cases here hold requests open by
+  /// design. At an hour it never fires within any [advance] a test makes, and [pending] / [delays]
+  /// leave out timers that long — they count the client's own short timers only.
+  static const Duration requestTimeout = Duration(hours: 1);
+
+  Iterable<_FakeTimer> get _counted =>
+      _timers.where((_FakeTimer timer) => timer.length < requestTimeout);
+
+  /// The client's own timers still waiting (repair retry, write retry, reconnect backoff) — a
+  /// closed client must leave none behind.
+  int get pending => _counted.length;
+
+  /// Delays of those timers, from now.
+  List<Duration> get delays =>
+      <Duration>[for (final _FakeTimer timer in _counted) timer.at - _now];
+
+  /// Moves the clock by [by] and fires, in time order, everything now due, letting the work each
+  /// one starts run before the next fires.
+  Future<void> advance(Duration by) async {
+    final Duration target = _now + by;
+    while (true) {
+      _FakeTimer? due;
+      for (final _FakeTimer timer in _timers) {
+        if (timer.at <= target && (due == null || timer.at < due.at)) due = timer;
+      }
+      if (due == null) break;
+      _timers.remove(due);
+      _now = due.at;
+      due.fire();
+      await settle(4);
+    }
+    _now = target;
+  }
+}
+
+class _FakeTimer implements Timer {
+  _FakeTimer(this._clock, this.at, this.length, this._callback);
+
+  final FakeClock _clock;
+  final Duration at;
+  final Duration length;
+  final void Function() _callback;
+  bool _fired = false;
+
+  void fire() {
+    _fired = true;
+    _callback();
+  }
+
+  @override
+  void cancel() => _clock._timers.remove(this);
+
+  @override
+  bool get isActive => !_fired && _clock._timers.contains(this);
+
+  @override
+  int get tick => _fired ? 1 : 0;
 }
 
 ImOptions optionsFor(
@@ -321,6 +436,7 @@ ImOptions optionsFor(
   Duration cursorSaveDebounce = Duration.zero,
   ImLogger? logger,
   String userId = 'alice',
+  Duration requestTimeout = const Duration(milliseconds: 200),
 }) =>
     ImOptions(
       endpoint: 'wss://im.test',
@@ -330,7 +446,7 @@ ImOptions optionsFor(
       userId: userId,
       cursorStore: cursorStore ?? RecordingCursorStore(),
       platform: ImPlatform.web,
-      requestTimeout: const Duration(milliseconds: 200),
+      requestTimeout: requestTimeout,
       maxAutoRepairSeq: maxAutoRepairSeq,
       cursorSaveDebounce: cursorSaveDebounce,
       logger: logger ?? (String _) {},
@@ -360,6 +476,8 @@ Future<void> settle([int turns = 8]) async {
 }
 
 /// Connects a client against [gateway] and waits until the first `conn.sync` has been answered.
+///
+/// With a [clock], the client is built and connected inside its zone, so its timers are virtual.
 Future<ImClient> connectedClient(
   FakeGateway gateway, {
   ImCursorStore? cursorStore,
@@ -368,18 +486,21 @@ Future<ImClient> connectedClient(
   Future<String?> Function()? onTokenExpired,
   ImLogger? logger,
   String userId = 'alice',
+  FakeClock? clock,
 }) async {
-  final ImClient client = ImClient(optionsFor(
-    gateway.connect,
-    cursorStore: cursorStore,
-    maxAutoRepairSeq: maxAutoRepairSeq,
-    cursorSaveDebounce: cursorSaveDebounce,
-    onTokenExpired: onTokenExpired,
-    logger: logger,
-    userId: userId,
-  ));
+  ImClient build() => ImClient(optionsFor(
+        gateway.connect,
+        cursorStore: cursorStore,
+        maxAutoRepairSeq: maxAutoRepairSeq,
+        cursorSaveDebounce: cursorSaveDebounce,
+        onTokenExpired: onTokenExpired,
+        logger: logger,
+        userId: userId,
+        requestTimeout: clock == null ? const Duration(milliseconds: 200) : FakeClock.requestTimeout,
+      ));
+  final ImClient client = clock == null ? build() : clock.run(build);
 
-  unawaited(client.connect());
+  unawaited(clock == null ? client.connect() : clock.run(client.connect));
   await pumpUntil(() => gateway.sockets.isNotEmpty, because: 'no socket was created');
   gateway.openLatest();
   await pumpUntil(
@@ -402,6 +523,14 @@ Map<String, dynamic> reply(String id, String target, Map<String, dynamic> data) 
       'target': target,
       'status': 0,
       'body': <String, dynamic>{'code': 0, 'serverTime': 1, 'data': data},
+    };
+
+/// A reply carrying a non-zero business [code] for request [id].
+Map<String, dynamic> failure(String id, String target, int code) => <String, dynamic>{
+      'id': id,
+      'target': target,
+      'status': 0,
+      'body': <String, dynamic>{'code': code, 'message': 'refused', 'serverTime': 1},
     };
 
 Map<String, dynamic> push(String target, Map<String, dynamic> data) => <String, dynamic>{

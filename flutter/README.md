@@ -100,7 +100,11 @@ Three rules follow, and they are why the API looks the way it does:
 - **You call `commit`, the SDK does not.** A listener returning means the message reached your
   process's memory, which is exactly the state a crash loses. Call `im.commit(conversationId, seq)`
   after your own write completes. It is monotonic, so a lower seq is ignored rather than an error —
-  which is also how you re-derive cursors from your own database if you ever need to.
+  which is also how you re-derive cursors from your own database if you ever need to (before
+  `connect()` is fine: for a conversation the SDK has no record of, the commit sets the position,
+  and it is written once the store has been read). A `commit` above a hole — a stretch the SDK has
+  not managed to fetch yet — is held, and lands when the hole is repaired; the stored cursor never
+  steps over a message you have not been handed.
 - **Delivery is at-least-once.** A cold start redelivers anything delivered but never committed,
   and a gap repair can hand a message over twice. Be idempotent on `ImMessage.messageId`.
   Within one process, a reconnect does not replay what was already handed to you. An app that never
@@ -205,6 +209,16 @@ never jumps forward and then fills in behind. Both loops page properly: `conn.sy
 is false (a user with more than 200 conversations otherwise gets gaps reported for the first page
 only), and `msg.sync` until *it* says it is done (the server clamps a range to 500 messages and
 computes `hasMore` on the raw window, so a page can be short — even empty — with more behind it).
+`conversationCursor` only advances once a run has read every page and every repair it started has
+settled. The acknowledgement of your own send counts as an arriving message: if it skips a number,
+the messages below it are fetched and delivered first. A repair that fails is retried on the same
+socket — after 1 s, doubling to 30 s, ±20 % — without waiting for a reconnect; one the server
+refuses for good (you are no longer in the group, say) is skipped exactly like an oversized gap and
+reported through `conversationNeedsReload`; one refused with `1100`–`1102`, `1201`, `2101` or
+`2102` (a token, an operator or a payment cures it, and the messages are still there) is left for
+the next connect. The retry has no attempt limit; when it reaches the 30 s ceiling `errors` hears
+about it once. A cursor-store write that fails is retried on its own timer (and reported each
+time) until it succeeds or the client disconnects.
 
 **Knows when it gave up.** Past `maxAutoRepairSeq` (default 500) the SDK does not backfill: it
 advances the cursor past the hole, commits, and raises `conversationNeedsReload`. Both halves
@@ -705,11 +719,12 @@ dart pub get
 dart test
 ```
 
-216 cases, no Flutter toolchain required — the suite runs under the plain Dart SDK, which is worth
+277 cases, no Flutter toolchain required — the suite runs under the plain Dart SDK, which is worth
 preserving. It drives a fake socket, because every behaviour worth testing here is defined by what
 happens when a socket dies and a real one cannot be made to die on cue. The 26 conformance cases
 from `sdk/CONTRACT.md` §10 are named and numbered in `test/cursor_test.dart`, `test/push_test.dart`,
-`test/error_test.dart` and `test/ordering_test.dart`; the backoff is checked statistically, because
+`test/error_test.dart` and `test/ordering_test.dart`; K1–K11 and P1–P10 carry the same names as in
+the other four SDKs, in `test/delivery_rules_test.dart` and `test/repair_outcomes_test.dart`; the backoff is checked statistically, because
 5000 draws is the only honest way to tell full jitter from a fixed delay.
 
 `test/t3_test.dart` pins every T3 request body on the wire — key set, values and JSON kind —

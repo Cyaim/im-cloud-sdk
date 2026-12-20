@@ -300,7 +300,13 @@ void main() {
       await client.dispose();
     });
 
-    test('7. deliveredResetsToCommittedOnReconnect', () async {
+    test('7. deliveredResetsToBaselineOnReconnect', () async {
+      // CONTRACT §10 case 7, §5.2(2). The reset is to max(committedSeq, mark): what this process
+      // handed over is not handed over again because the socket reconnected, and the server's
+      // `gapsFrom` (computed from committedSeq) does not drag the repair back below it. A new
+      // process has no mark, so it replays everything above committedSeq.
+      // Until 2026-12-20 this case was `deliveredResetsToCommittedOnReconnect` and asserted
+      // [4, 5, 4, 5] in the same process.
       final RecordingCursorStore store = RecordingCursorStore(
         initial: const ImCursorSnapshot(convSeqs: <String, int>{'c1': 3}),
       );
@@ -341,14 +347,48 @@ void main() {
       await pumpUntil(() => gateway.sockets.length >= 2, timeout: const Duration(seconds: 6));
       gateway.openLatest();
       await pumpUntil(() => gateway.callsTo('conn.sync') >= 2, timeout: const Duration(seconds: 6));
-      await pumpUntil(() => delivered.length == 4,
-          because: 'the uncommitted message was not redelivered after the reconnect');
+      await settle(20);
 
-      expect(gateway.requestsTo('conn.sync')[1].body['convSeqs'], <String, dynamic>{'c1': 3});
-      expect(delivered, <int>[4, 5, 4, 5],
-          reason: 'uncommitted messages must be delivered again, not suppressed as duplicates');
+      expect(client.deliveredSeq('c1'), 5, reason: 'the baseline is the mark, not committedSeq');
+      expect(gateway.requestsTo('conn.sync')[1].body['convSeqs'], <String, dynamic>{'c1': 3},
+          reason: 'convSeqs still reports committedSeq');
+      expect(gateway.callsTo('msg.sync'), 0, reason: 'nothing owed above the baseline');
+      expect(delivered, <int>[4, 5], reason: 'not handed over again in the same process');
 
+      // A cold start on the same store: no mark, so the baseline is committedSeq and 4, 5 come
+      // again.
       await client.dispose();
+      final FakeGateway restartedGateway = FakeGateway();
+      restartedGateway.on(
+        'conn.sync',
+        (FakeRequest _) => FakeData(resumePage(
+          conversations: <Map<String, dynamic>>[
+            conversationView('c1', maxSeq: 5, updatedAt: 20),
+          ],
+          gapsFrom: <String, dynamic>{'c1': 4},
+        )),
+      );
+      restartedGateway.on(
+        'msg.sync',
+        (FakeRequest _) => FakeData(syncPage(conversationId: 'c1', seqs: <int>[4, 5], hasMore: false)),
+      );
+      final ImClient restarted = ImClient(optionsFor(
+        restartedGateway.connect,
+        cursorStore: RecordingCursorStore(initial: store.persisted),
+      ));
+      final List<int> replayed = <int>[];
+      restarted.messages.listen((ImMessage m) => replayed.add(m.seq));
+      unawaited(restarted.connect());
+      await pumpUntil(() => restartedGateway.sockets.isNotEmpty);
+      restartedGateway.openLatest();
+      await pumpUntil(() => replayed.length == 2,
+          because: 'a cold start did not replay what was never committed');
+      expect(restartedGateway.requestsTo('conn.sync')[0].body['convSeqs'],
+          <String, dynamic>{'c1': 3});
+      expect(restartedGateway.requestsTo('msg.sync')[0].body['fromSeq'], 4);
+      expect(replayed, <int>[4, 5]);
+
+      await restarted.dispose();
     });
   });
 
@@ -650,6 +690,16 @@ void main() {
       final RecordingCursorStore store = RecordingCursorStore();
       final FakeGateway gateway = FakeGateway();
       final ImClient client = await connectedClient(gateway, cursorStore: store);
+      final List<int> delivered = <int>[];
+      client.messages.listen((ImMessage m) => delivered.add(m.seq));
+
+      // A commit lands only at or below what was received contiguously (CONTRACT §5.2(4)); the
+      // live first sight of 1 is an adoption at 0. (Until 2026-12-20 this case committed with
+      // nothing received.)
+      for (int seq = 1; seq <= 11; seq++) {
+        gateway.socket.deliver(push('evt.message', message('c1', seq)));
+      }
+      await pumpUntil(() => delivered.length == 11);
 
       await client.commit('c1', 10);
       await client.commit('c1', 4);

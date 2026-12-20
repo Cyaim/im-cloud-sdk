@@ -9,6 +9,46 @@ First published release. It is deliberately **not** `1.0.0` — `1.0.0` is reser
 tiers T0 and T1 complete on all five platforms with §5 and §6 implemented everywhere. The previous
 `1.0.0` in this manifest had never been published and was a promise the SDK did not keep.
 
+### Changed (2026-12-20, delivery rules A–E — CONTRACT §5, §10 K1–K11, P1–P10)
+
+Ported from the TypeScript reference (`89bc1a0` → `5b33aa1`), plus the two fixes of the second
+review round that land in TypeScript after it (P9, P10).
+
+- **A — one baseline for every conversation.** Every reconnect resets `deliveredSeq` to
+  `max(committedSeq, mark)` and the resume run computes every known conversation's repair range
+  from it (an empty range is recorded too, so a lower `gapsFrom` cannot win); a repair judges
+  duplicates against the mark. **Visible to integrators:** within one process a reconnect no longer
+  redelivers what was handed over but not committed; a cold start still does.
+- **B — live first sight is an adoption at `seq − 1`,** for a pushed message and for the
+  acknowledgement of your own send, written to the store before the message is handed over. The
+  live gap check is "the conversation is known", not "`deliveredSeq > 0`".
+- **Own sends repair first.** `sendRequest`'s acknowledgement goes through the conversation's lane:
+  above a hole it repairs the hole and hands it over before `deliveredSeq` moves (K11). The send
+  itself does not wait for that.
+- **C — a run moves `conversationCursor` only when every repair it started settled.** A repair
+  settles when answered in full, declined as oversized, or refused with a terminal code (handled
+  exactly as oversized). `1100`–`1102`, `1201`, `2101`, `2102` are held: not settled, not retried on
+  the connection, taken over by the next run.
+- **D — a failed repair is retried on the same connection**: 1, 2, 4, 8, 16 s, then 30 s for good,
+  ±20 %, no attempt limit, one report on `errors` when it reaches the ceiling; dropped when the
+  socket leaves `open`, on `disconnect`, `logout` and `dispose`. A failed repair no longer withholds
+  the message that revealed it.
+- **E — `commit` never carries the cursor over a hole.** A commit above the mark is held and lands,
+  whole, when the mark reaches it. A commit for a conversation with no record at all establishes
+  the position; it is written only once the store has been read (P9), and a snapshot loaded after
+  it does not lower it. `commit` no longer moves `deliveredSeq`.
+- **An all-hidden `msg.sync` page with `hasMore` continues from `cursor + limit`** and moves the mark
+  over exactly that span (it used to jump to `maxSeq + 1`, skipping the rest when
+  `maxAutoRepairSeq` > 500); a page that makes no progress is the oversized case.
+- **A failed cursor-store write is retried on its own timer** (the debounce interval, 1 s when that
+  is 0, doubling to 30 s) until it succeeds, each failure reported; a disconnected or disposed
+  client stops retrying (P10), its last flush is still tried once.
+- Tests: `test/delivery_rules_test.dart` (K1–K4, K7, K9, K11, five probes) and
+  `test/repair_outcomes_test.dart` (K5, K6, K8, K10, P1–P10, the retry schedule and ceiling, ten
+  probes), driven by a `Zone`-based virtual clock in `test/support.dart`. Thirteen earlier cases
+  were rewritten to the new contract, eleven with changed assertions; case 7 is now
+  `deliveredResetsToBaselineOnReconnect`. Suite: 277 cases (was 237).
+
 ### Added (2026-10-29, single-chat ids)
 
 - **`singleConversationId(a, b)`** — the id the server gives the single chat between two users,
