@@ -9,6 +9,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.coroutineScope
@@ -121,14 +122,24 @@ public class ImClient(
     private val cursors: CursorBook = CursorBook(onCommitMoved = { writer.schedule() })
     private val inboxes = ConcurrentHashMap<String, Channel<InboxCommand>>()
 
-    private val _errors = MutableSharedFlow<ImException>(replay = 0, extraBufferCapacity = 64)
+    // DROP_OLDEST: `tryEmit` always succeeds and never suspends, so reporting a failure can never hold
+    // up the delivery path that hit it; and one collector that stopped reading only loses its own
+    // oldest errors — it cannot make every other collector miss the newest ones (with the default
+    // SUSPEND a full buffer made `tryEmit` fail, and the error was dropped for everybody).
+    // 溢出丢最旧的：tryEmit 永不失败、永不挂起；卡住的收集者只丢它自己最旧的错误，不连累别的收集者。
+    private val _errors = MutableSharedFlow<ImException>(
+        replay = 0,
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST,
+    )
 
     /**
      * Failures the SDK hit on its own, with nobody's call to throw them from — a cursor store write
      * that failed (CONTRACT.md §5.5: retried on a timer, and reported every time), and a gap repair
      * still failing once its same-connection retry has backed off to 30 s (§5.10: reported once per
      * retry). Hot and without replay; a failure emitted while nothing collects is dropped from the
-     * flow but still logged through [ImOptions.logger].
+     * flow but still logged through [ImOptions.logger]. Never back-pressures the SDK: a collector that
+     * falls more than 64 errors behind loses its oldest ones, and no other collector misses any.
      *
      * SDK 自己遇到、没有调用方可抛的失败：游标存储写失败（每次都报，且会自己重试）、同连接补洞重试退避到 30 秒仍失败（每条重试报一次）。
      */

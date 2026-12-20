@@ -2,6 +2,7 @@ package com.cyaim.im.client
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -487,35 +488,66 @@ internal class CursorWriter(
             return
         }
         if (timer?.isActive == true) return
-        timer = scope.launch {
-            delay(flushInterval)
-            flushNow()
-        }
+        arm(flushInterval)
     }
 
-    /** Writes now, if anything changed since the last write. Suspends until the store returns. */
+    /**
+     * Arms the debounce / retry timer. Its body **first lets go of [timer]**, before it writes: a write
+     * the timer itself makes can fail, and [scheduleWriteRetry] must then see no pending timer — not
+     * this one, still running — or a write retried by its own timer would be retried exactly once.
+     * Lazy, so [timer] holds the job before the body can run and compare itself against it.
+     *
+     * 定时器体先放开 timer 再写：定时器自己做的那次写失败时，scheduleWriteRetry 不能把正在运行的自己当成「还有定时器」，否则只重试一次。
+     */
+    private fun arm(wait: Duration) {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            delay(wait)
+            val self = this.coroutineContext[Job]
+            if (timer === self) timer = null
+            flushNow()
+        }
+        timer = job
+        job.start()
+    }
+
+    /**
+     * Writes now, if anything changed since the last write. Suspends until the store returns.
+     *
+     * Always through [writing], and [dirty] is cleared only once the lock is held, right before the
+     * snapshot is taken. Two consequences:
+     * - a flush that waits for the lock has consumed nothing, so a [flushBlocking] or a cancellation in
+     *   that window loses no change;
+     * - a flush whose change an earlier, still-running write already carries does not return before
+     *   that write has landed — an adoption is never handed over ahead of its write (rule B).
+     *
+     * 一律经写锁；dirty 在拿到锁之后、取快照之前才清。等锁的 flush 什么都没吃掉；改动已被在途写带走的 flush 也要等那次写落地才返回。
+     */
     suspend fun flushNow() {
         // Before the load has finished, stay dirty: the load writes the state when it is done.
         if (!loadSettled) return
+        writing.withLock { writeLocked() }
+    }
+
+    /** One write attempt; the caller holds [writing]. */
+    private suspend fun writeLocked() {
         if (!dirty.getAndSet(false)) return
-        writing.withLock {
-            // Taken inside the lock, so two flushes racing cannot land an older snapshot last.
-            val pending = snapshot()
-            try {
-                withContext(storeContext) { store.save(pending) }
-                failedWrites = 0
-            } catch (cancellation: CancellationException) {
-                dirty.set(true)
-                throw cancellation
-            } catch (failure: Throwable) {
-                // Leave it dirty, retry on a timer of its own, and say so — a store that silently
-                // stopped saving looks exactly like one that is working until the next cold start.
-                // 写失败：保持待写、自己安排重试（不等下一次无关的写），并照样报出。
-                dirty.set(true)
-                failedWrites += 1
-                scheduleWriteRetry()
-                surface(failure, "cursor store save failed; retrying, and a cold start may re-deliver messages")
-            }
+        // Taken inside the lock, after dirty was cleared: a change made from here on sets it again,
+        // and two flushes racing cannot land an older snapshot last.
+        val pending = snapshot()
+        try {
+            withContext(storeContext) { store.save(pending) }
+            failedWrites = 0
+        } catch (cancellation: CancellationException) {
+            dirty.set(true)
+            throw cancellation
+        } catch (failure: Throwable) {
+            // Leave it dirty, retry on a timer of its own, and say so — a store that silently
+            // stopped saving looks exactly like one that is working until the next cold start.
+            // 写失败：保持待写、自己安排重试（不等下一次无关的写），并照样报出。
+            dirty.set(true)
+            failedWrites += 1
+            scheduleWriteRetry()
+            surface(failure, "cursor store save failed; retrying, and a cold start may re-deliver messages")
         }
     }
 
@@ -530,10 +562,7 @@ internal class CursorWriter(
         val base = if (flushInterval > Duration.ZERO) flushInterval else WriteRetryFloor
         val doublings = (failedWrites - 1).coerceIn(0, 16)
         val wait = minOf(WriteRetryMax, base * (1L shl doublings).toDouble())
-        timer = scope.launch {
-            delay(wait)
-            flushNow()
-        }
+        arm(wait)
     }
 
     /** Stops the debounce / retry timer and schedules no new retry. Does not write. */
@@ -551,15 +580,47 @@ internal class CursorWriter(
      * write. The alternative is losing every commit made since the last debounce window, on the
      * one code path — logout, process teardown — where the next thing that happens is a cold start.
      * Attempted once; a failure is surfaced and not retried (the writer is disposed by then).
+     *
+     * Under the same lock as every other write. When it is free — the usual case — the write is made
+     * here, before `close()` returns. When a write is in flight, waiting for it on this thread could
+     * deadlock (that write may need the very thread `close()` was called on to finish), and writing
+     * beside it would race it — two saves of one store at once, the older snapshot possibly landing
+     * last. So the final write is queued behind it instead, on the store context and outside the
+     * client's scope (which `close()` cancels next): it runs once the in-flight write lets go, and
+     * writes whatever is still dirty then — including every change made while that write was running.
+     *
+     * 与其他写同一把锁。锁空闲时就地写完再返回；有写在途时不在调用线程上等（可能死锁）、也不与它并发写，
+     * 而是排在它后面、在存储上下文里（不属于即将被取消的 scope）写一次，写的是届时仍待写的全部改动。
      */
     fun flushBlocking() {
         if (!loadSettled) return
-        if (!dirty.getAndSet(false)) return
-        try {
-            store.save(snapshot())
-        } catch (failure: Throwable) {
-            dirty.set(true)
-            surface(failure, "cursor store save failed during close")
+        if (writing.tryLock()) {
+            try {
+                if (!dirty.getAndSet(false)) return
+                try {
+                    store.save(snapshot())
+                } catch (failure: Throwable) {
+                    dirty.set(true)
+                    surface(failure, "cursor store save failed during close")
+                }
+            } finally {
+                writing.unlock()
+            }
+            return
+        }
+        CoroutineScope(storeContext + Job()).launch {
+            writing.withLock {
+                if (!dirty.getAndSet(false)) return@withLock
+                try {
+                    store.save(snapshot())
+                } catch (cancellation: CancellationException) {
+                    dirty.set(true)
+                    throw cancellation
+                } catch (failure: Throwable) {
+                    dirty.set(true)
+                    surface(failure, "cursor store save failed during close")
+                }
+            }
         }
     }
 
