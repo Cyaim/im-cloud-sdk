@@ -494,6 +494,7 @@ export class ImClient {
   /** Idempotent. Loads the cursor store on the first call, before the socket is opened. */
   async connect(): Promise<void> {
     await this.prepare();
+    this.cursors.reopen();
     this.installSuspendHooks();
     await this.connection.connect();
   }

@@ -45,9 +45,15 @@ five SDKs carry the whole set.
   typically re-deriving cursors before the first `connect()`) establishes the position instead of
   being held; held, the resume run adopted `maxSeq` over it and the messages between were lost. A
   snapshot loaded after such a commit no longer lowers it.
+  Nothing is written to the store before it has been read: such a commit is merged with the loaded
+  snapshot and written once the load has finished (before, it overwrote the stored snapshot with
+  one holding only that conversation, and every other conversation was adopted afresh).
 - **A failed cursor write is retried on its own timer** (the debounce interval, 1 s when it is off,
   doubling to 30 s) until it lands, and each failure is still surfaced through `onError`. Before, a
   failed live first-sight adoption waited for an unrelated write that might never come.
+  `disconnect()` / `logout()` stop those retries (the write they make is still attempted once and
+  reported): a closed client's late write overwrote what a newer client on the same store had
+  written. `connect()` on the same instance re-enables them.
 - `repairRetryBase` / `repairRetryDelay` and their three constants are in the backoff exports. The
   retry's timer seam is internal (not on `ImClientOptions`, not exported).
 

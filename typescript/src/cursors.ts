@@ -367,6 +367,20 @@ export class ImCursors {
   private writes: Promise<void> = Promise.resolve();
 
   private loaded = false;
+  /**
+   * True once `load()` has **finished** — `loaded` flips at its start. Nothing is written before
+   * this: a write made earlier would carry only what this process set before the snapshot was read
+   * (a commit before the first `connect()`) and would replace every other conversation's entry in
+   * the store with nothing (CONTRACT §5.2(4)).
+   */
+  private loadSettled = false;
+  /**
+   * Set by {@link dispose} (`disconnect()` / `logout()`), cleared by {@link reopen} (`connect()`).
+   * A disposed instance schedules no write retries: its late write would overwrite what a newer
+   * client on the same store has written since, or put cursors back into a store the application
+   * cleared on logout (CONTRACT §5.5).
+   */
+  private disposed = false;
   private failed = false;
   private rejectedForeignScope = false;
   private restoredCount = 0;
@@ -502,6 +516,19 @@ export class ImCursors {
   async load(): Promise<void> {
     if (this.loaded) return;
     this.loaded = true;
+
+    try {
+      await this.loadOnce();
+    } finally {
+      this.loadSettled = true;
+    }
+
+    // Changes made before the snapshot was read (a commit before the first connect) were held back;
+    // merged now (`max`), they are written at once.
+    if (this.dirty && !this.failed) await this.flush();
+  }
+
+  private async loadOnce(): Promise<void> {
 
     if (isVolatileCursorStore(this.store)) {
       this.onWarn(
@@ -763,12 +790,22 @@ export class ImCursors {
     return this.enqueueWrite();
   }
 
-  /** Stops the debounce timer. Does not write — call {@link flush} first if the state matters. */
+  /**
+   * Stops the debounce timer and any write retry, and schedules no new retry (CONTRACT §5.5). Does
+   * not write — call {@link flush} first if the state matters; that one write is still attempted and
+   * a failure of it is still surfaced, it is just not retried by an instance that has been closed.
+   */
   dispose(): void {
+    this.disposed = true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
+  }
+
+  /** The client is connecting again after a `dispose()`: write retries are allowed again. */
+  reopen(): void {
+    this.disposed = false;
   }
 
   private schedule(): void {
@@ -793,7 +830,7 @@ export class ImCursors {
    * already covers it — and is `unref`'d, so it never keeps a host process alive on its own.
    */
   private scheduleWriteRetry(): void {
-    if (this.failed || this.timer) return;
+    if (this.failed || this.disposed || this.timer) return;
     const base = this.flushIntervalMs > 0 ? this.flushIntervalMs : WRITE_RETRY_FLOOR_MS;
     const delay = Math.min(WRITE_RETRY_MAX_MS, base * 2 ** Math.min(this.failedWrites - 1, 16));
     this.timer = setTimeout(() => {
@@ -813,7 +850,8 @@ export class ImCursors {
   }
 
   private async writeNow(): Promise<void> {
-    if (!this.dirty || this.failed) return;
+    // Before the load has finished, stay dirty: `load()` writes the merged state when it is done.
+    if (!this.dirty || this.failed || !this.loadSettled) return;
 
     this.dirty = false;
     const snapshot = this.snapshot();

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import { REPAIR_RETRY_MAX_MS, repairRetryDelay } from '../src/backoff.js';
 import { ImErrorCode } from '../src/protocol.js';
 import { FakeSocket, message, until } from './fake-socket.js';
-import type { ImCursorSnapshot } from '../src/cursors.js';
+import { emptySnapshot, type ImCursorSnapshot, type ImCursorStore } from '../src/cursors.js';
 import { ImClient } from '../src/client.js';
 import { ManualTimers, RecordingCursorStore, clientOptions, closeAll, openClient, opened } from './doubles.js';
 
@@ -823,5 +823,85 @@ describe('repair retry ceiling (CONTRACT §5.10)', () => {
       await until(() => timers.pending === 1);
     }
     assert.equal(ceilingReports().length, 1, 'once per retry, not every 30 s');
+  });
+});
+
+/**
+ * A store shared the way a real one is: `load` returns what was last saved, and one save can be made
+ * to fail. Two clients on it in one process are what a re-login or a rebuilt client looks like.
+ */
+class SharedStore implements ImCursorStore {
+  readonly saves: ImCursorSnapshot[] = [];
+  failNext = false;
+
+  constructor(private current: ImCursorSnapshot = emptySnapshot()) {}
+
+  load(): ImCursorSnapshot {
+    return structuredClone(this.current);
+  }
+
+  save(snapshot: ImCursorSnapshot): void {
+    if (this.failNext) {
+      this.failNext = false;
+      throw new Error('disk busy');
+    }
+    this.current = structuredClone(snapshot);
+    this.saves.push(structuredClone(snapshot));
+  }
+}
+
+describe('delivery rules (CONTRACT §10 P9–P10)', () => {
+  beforeEach(() => FakeSocket.reset());
+  afterEach(closeAll);
+
+  it('P9 commitBeforeLoadDoesNotClobberStore', async () => {
+    const store = new SharedStore({ convSeqs: { c2: 10 }, conversationCursor: 0 });
+    const client = new ImClient(clientOptions({ cursorStore: store }));
+    opened.push(client);
+
+    // Before connect() — before the store has been read — the app re-derives c1 from its database.
+    client.commit('c1', 50);
+    await settle();
+    assert.equal(store.saves.length, 0, 'nothing is written before the snapshot has been read');
+
+    void client.connect();
+    await until(() => FakeSocket.instances.length > 0);
+    const socket = FakeSocket.latest;
+    socket.open();
+    await until(() => socket.requestsTo('conn.sync').length > 0);
+    assert.deepEqual(socket.requestsTo('conn.sync')[0]!.body.convSeqs, { c1: 50, c2: 10 }, 'merged, then reported');
+    assert.ok(store.saves.length >= 1, 'the merged state was written once the load finished');
+    assert.ok(store.saves.every((s) => s.convSeqs['c2'] === 10), 'c2 never left the store');
+    assert.equal(store.load().convSeqs['c1'], 50);
+  });
+
+  it('P10 disposedClientStopsWriteRetries', async () => {
+    const store = new SharedStore();
+    const timers = new ManualTimers();
+    const a = await openClient({ cursorStore: store, cursorFlushIntervalMs: 50, timers });
+    const socketA = FakeSocket.latest;
+    socketA.push('evt.message', message('c1', 301));
+    socketA.push('evt.message', message('c1', 302));
+    await until(() => a.delivered.length === 2);
+    assert.equal(store.load().convSeqs['c1'], 300, 'first sight adopted and flushed');
+
+    // 302 is committed but still inside the debounce; the write disconnect() makes fails.
+    a.client.commit('c1', 302);
+    store.failNext = true;
+    a.client.disconnect();
+    await until(() => a.errors.some((e) => /cursor store save failed/.test(e)));
+
+    // A new client on the same store (a re-login) sees c9 for the first time and adopts it.
+    FakeSocket.reset();
+    const b = await openClient({ cursorStore: store, timers: new ManualTimers() });
+    FakeSocket.latest.push('evt.message', message('c9', 100));
+    await until(() => b.delivered.length === 1);
+    assert.deepEqual(store.load().convSeqs, { c1: 300, c9: 99 });
+
+    // Long past the closed client's retry delay: it must not have written its own old snapshot.
+    await settle(300);
+    assert.ok(!store.saves.some((s) => s.convSeqs['c1'] === 302), 'the disposed client wrote nothing after its failed flush');
+    assert.deepEqual(store.load().convSeqs, { c1: 300, c9: 99 }, "c9's adoption entry survives");
+    assert.equal(a.errors.filter((e) => /cursor store save failed/.test(e)).length, 1, 'the one flush was attempted and reported');
   });
 });
