@@ -106,7 +106,7 @@ class ImCursors {
   Timer? _debounceTimer;
   Future<void> _writing = Future<void>.value();
 
-  /// True when the last [load] threw, until a later one succeeds.
+  /// True when [load] threw — for the life of this instance; it is not loaded again in-process.
   ///
   /// The SDK then refuses to move a cursor **by itself**: [adopt] and [setConversationCursor]
   /// become no-ops. §5.8 — a failed load and a fresh install are indistinguishable to the adoption
@@ -120,11 +120,14 @@ class ImCursors {
   /// the very thing §5.2(4) "nothing is written before the snapshot has been read" forbids.
   ///
   /// [commit] and [skipTo] keep working **in memory**: re-deriving cursors from the application's
-  /// own store is the sanctioned recovery, and this session's repairs follow it. A later [load]
-  /// that succeeds merges them with the snapshot (`max`) and writes the result at once.
+  /// own store is the sanctioned recovery, and this session's repairs follow it. Nothing of it is
+  /// written; the next cold start reads the untouched store. (No in-process reload either: a live
+  /// message in a conversation the store never told us about starts a mark with no floor under
+  /// it, and a reload keeping that mark would carry the baseline over the hole below it.) [clear]
+  /// is the one write that still happens — an explicit wipe.
   ///
-  /// 加载失败：SDK 不自行推进游标，也不写存储（整份写会抹掉存储里其它会话的位置）；commit / skipTo 只改内存，
-  /// 之后某次 load 成功时与快照取 max 合并并立即落盘。
+  /// 加载失败：SDK 不自行推进游标，也不写存储（整份写会抹掉存储里其它会话的位置）；commit / skipTo 只改内存；
+  /// 不在进程内重新 load（冻结期间无底起的 mark 会越过洞），恢复交给下一次冷启动。
   bool get loadFailed => _loadFailed;
 
   /// True once [load] has completed, successfully or not.
@@ -202,11 +205,10 @@ class ImCursors {
   bool knows(String conversationId) =>
       _committed.containsKey(conversationId) || _received.containsKey(conversationId);
 
-  /// Reads the store — once, or again after a load that failed. Rethrows whatever the store
-  /// threw, after marking the cursors frozen ([loadFailed]), so the caller can surface it to the
-  /// application. The caller does not run two at once.
+  /// Reads the store exactly once. Rethrows whatever the store threw, after marking the cursors
+  /// frozen ([loadFailed]), so the caller can surface it to the application.
   Future<void> load() async {
-    if (_loaded && !_loadFailed) return;
+    if (_loaded) return;
     _loaded = true;
 
     if (store is ImInMemoryCursorStore) {
@@ -229,7 +231,6 @@ class ImCursors {
       final String? stamped = loaded.scope;
       if (stamped != null && stamped != scope.key) {
         _foreignScopeRejected = true;
-        _loadFailed = false;
         _warn(
           'the cursor store holds cursors for "$stamped" but this session is "${scope.key}"; '
           "starting clean rather than replaying another account's position. Key the store per "
@@ -249,12 +250,7 @@ class ImCursors {
         _committed[entry.key] = committed > seq ? committed : seq;
         _delivered[entry.key] = delivered > seq ? delivered : seq;
       }
-      if (loaded.conversationCursor > _conversationCursor) {
-        _conversationCursor = loaded.conversationCursor;
-      }
-      // After a failed load: the snapshot has now been read, so what this session committed in
-      // memory meanwhile is merged and may be written.
-      _loadFailed = false;
+      _conversationCursor = loaded.conversationCursor;
       _settleLoad();
     } catch (_) {
       _loadFailed = true;
@@ -263,9 +259,8 @@ class ImCursors {
     }
   }
 
-  /// Load is over: whatever changed before it (a commit before the first connect, or while an
-  /// earlier load had failed) is now merged with the snapshot, and is written at once. After a
-  /// failed load [flush] writes nothing.
+  /// Load is over: whatever changed before it (a commit before the first connect) is now merged
+  /// with the snapshot, and is written at once. After a failed load [flush] writes nothing.
   void _settleLoad() {
     _loadSettled = true;
     if (_dirty) unawaited(flush());
@@ -466,8 +461,9 @@ class ImCursors {
     _debounceTimer?.cancel();
     _debounceTimer = null;
     // Before the store has been read — or after a read that failed — memory holds only what changed
-    // in this session; writing that would erase every other stored entry. It stays dirty and a
-    // [load] that succeeds writes it once merged (CONTRACT §5.2(4); TypeScript's `failed`).
+    // in this session; writing that would erase every other stored entry. It stays dirty: [load]
+    // writes it once merged, and after a failed load nothing does (CONTRACT §5.2(4); TypeScript's
+    // `failed`).
     if (!_dirty || !_loadSettled || _loadFailed) return _writing;
 
     _dirty = false;
@@ -549,7 +545,7 @@ class ImCursors {
 
   Future<void> _scheduleSave() {
     _dirty = true;
-    // Kept in memory, written by the load that succeeds (see [loadFailed]); no timer to arm.
+    // Kept in memory only (see [loadFailed]); no timer to arm.
     if (_loadFailed) return Future<void>.value();
 
     // A floor of zero is legal and means "write through": Timer(Duration.zero) still defers to the

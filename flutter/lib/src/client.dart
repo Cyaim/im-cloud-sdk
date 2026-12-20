@@ -196,11 +196,6 @@ class ImClient {
 
   StreamSubscription<ImConnectionState>? _states;
   Future<void>? _loading;
-  bool _loadInFlight = false;
-
-  /// The connection ([_connectionEpoch]) the latest load attempt was made for. A failed load is
-  /// retried once per connection, not twice for the one [connect] has just loaded for.
-  int _loadAttemptEpoch = -1;
   bool _closed = false;
 
   /// Bumped every time the connection opens. A repair retry belongs to the connection it failed on
@@ -329,10 +324,7 @@ class ImClient {
 
   /// Loads the cursor store, then opens the socket. Idempotent.
   Future<void> connect() async {
-    // A load is made for the connection about to open — or for this one, if it is already open.
-    await _loadCursors(_connection.state == ImConnectionState.open
-        ? _connectionEpoch
-        : _connectionEpoch + 1);
+    await _loadCursors();
     _cursors.resumeWriteRetries();
     await _connection.connect();
   }
@@ -445,15 +437,15 @@ class ImClient {
   /// The cursors as they stand, for a diagnostics screen or an export.
   ImCursorSnapshot get cursors => _cursors.snapshot;
 
-  /// True when [ImOptions.cursorStore] failed to load and every cursor is frozen, until a later
-  /// load — tried again on every connect — succeeds.
+  /// True when [ImOptions.cursorStore] failed to load and every cursor is frozen for the life of
+  /// this instance (the store is read again on the next cold start, not in-process).
   ///
   /// The SDK will not adopt, advance anything by itself, or write the store while this is true,
   /// because a failed load and a fresh install are indistinguishable to the adoption branch
   /// (adopting destroys history sitting intact in the application's own database), and a write
   /// would replace every stored position with the few this session has seen. Re-derive your
-  /// cursors with [commit] — it is monotonic precisely so you can; it is kept in memory and
-  /// written once the store loads — or accept a re-download.
+  /// cursors with [commit] — it is monotonic precisely so you can; this session keeps it in memory
+  /// — or accept a re-download.
   bool get cursorsFrozen => _cursors.loadFailed;
 
   /// True when the store held cursors for a different `(host, appId, userId)` and the SDK discarded
@@ -610,31 +602,25 @@ class ImClient {
   /// the connect: live delivery still works, and refusing to connect would turn a recoverable
   /// storage problem into a dead app.
   ///
-  /// A failed load is tried again once per connection ([epoch]) — on the next [connect] and on
-  /// every reconnect — before that connection's `conn.sync`. When one succeeds, the snapshot is
-  /// merged with what the application committed meanwhile (`max`) and written at once.
+  /// Read once, for the life of this instance, as in TypeScript: a failed load is **not** retried
+  /// in-process. While frozen, a live message in a conversation the store never told us about is
+  /// handed over without a gap check, which starts a mark above any hole below it; a reload that
+  /// kept that mark would carry the baseline (and the next commit) over the hole for good. The next
+  /// cold start reads the store again, untouched, and repairs from the stored positions.
   ///
-  /// 加载失败：本连接内不采纳、不自行推进、不写存储；每次连接（含自动重连）在 conn.sync 之前重试一次，
-  /// 成功后与期间的 commit 取 max 合并再落盘。
-  Future<void> _loadCursors(int epoch) {
-    final Future<void>? loading = _loading;
-    if (loading != null &&
-        (_loadInFlight || !_cursors.loadFailed || _loadAttemptEpoch >= epoch)) {
-      return loading;
-    }
-    _loadAttemptEpoch = epoch;
-    _loadInFlight = true;
-    return _loading = _cursors.load().catchError((Object error) {
+  /// 加载失败：整个实例不采纳、不自行推进、不写存储，也不在进程内重试 load（冻结期间无底起的 mark
+  /// 会越过洞）；恢复交给下一次冷启动。
+  Future<void> _loadCursors() {
+    return _loading ??= _cursors.load().catchError((Object error) {
       _raise(ImException(
         ImErrorCode.serviceUnavailable,
         'the cursor store failed to load ($error). Until it loads no cursor will be adopted, '
         'advanced or written, because a failed load is indistinguishable from a fresh install: '
         'adopting would discard history you still hold, and writing would replace every stored '
-        'position with the few this session has seen. The load is tried again on the next '
-        'connect. Re-derive cursors with commit() — kept in memory, written once the store '
-        'loads — or accept a re-download.',
+        'position with the few this session has seen. The store is read again on the next cold '
+        'start. commit() still works in memory for this session; nothing is written.',
       ));
-    }).whenComplete(() => _loadInFlight = false);
+    });
   }
 
   Future<void> _onConnected() async {
@@ -649,11 +635,6 @@ class ImClient {
     // path that must not wait for anything.
     // 三件里最不紧急，也同样不在补洞前面 await：答不出日志请求的设备仍然是能聊天的设备。
     unawaited(_deviceLogs.check());
-
-    // A store that failed to load is tried again before this connection's conn.sync (once per
-    // connection; the first connect has just tried). Not awaited when it has loaded: a resolved
-    // `_loading` would still cost the resume a turn.
-    if (_cursors.loadFailed) await _loadCursors(_connectionEpoch);
 
     await _resume();
   }

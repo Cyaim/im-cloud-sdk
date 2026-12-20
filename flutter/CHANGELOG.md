@@ -32,9 +32,9 @@ review round that land in TypeScript after it (P9, P10).
 - **Nothing is written to the cursor store while it has failed to load** (§5.2(4)), as in
   TypeScript: `commit` and a skipped range move the cursors in memory only. A write then held only
   what this session had touched and replaced every other conversation's stored position, which the
-  next cold start adopted at a newer `maxSeq`. The load is tried again on the next connect and on
-  every reconnect; when it succeeds the snapshot is merged with what was committed meanwhile
-  (`max`) and written at once.
+  next cold start adopted at a newer `maxSeq`. As in TypeScript the store is not read again
+  in-process (a live message while frozen starts a mark above any hole below it, and a reload
+  keeping it would skip the hole); the next cold start reads the untouched store.
 - **C — a run moves `conversationCursor` only when every repair it started settled.** A repair
   settles when answered in full, declined as oversized, or refused with a terminal code (handled
   exactly as oversized). `1100`–`1102`, `1201`, `2101`, `2102` are held: not settled, not retried on

@@ -136,8 +136,7 @@ refuses to adopt, freezes every cursor (`im.cursorsFrozen`) and **writes nothing
 failed load and a fresh install are indistinguishable to the adoption branch, and adopting on a
 failed load destroys history that is sitting intact in your own database; a write would replace
 every stored position with the few this session has seen. `commit` still works, in memory. The
-load is tried again on the next connect (and every reconnect); once it succeeds, what you committed
-meanwhile is merged with the snapshot and written.
+store is not read again in-process; the next cold start reads it, untouched, and repairs from it.
 
 On the **web** there is no filesystem, so `ImCursorStore.file` throws. Implement `ImCursorStore`
 over `localStorage` or IndexedDB — it is two methods — or pass `ImCursorStore.inMemory()` and

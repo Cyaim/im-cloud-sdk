@@ -1003,9 +1003,7 @@ void main() {
       expect(b.seqs, <int>[11, 12, 13, 14, 15]);
     });
 
-    test(
-        'P9 (failed load) the load is tried again on the next connect, merges what was committed '
-        'meanwhile and writes it', () async {
+    test('P9 (failed load) a reconnect does not load the store again, and writes nothing', () async {
       final RecordingCursorStore store = RecordingCursorStore(
         initial: const ImCursorSnapshot(convSeqs: <String, int>{'c1': 5, 'c2': 10}),
         failLoad: true,
@@ -1017,19 +1015,73 @@ void main() {
       await pumpUntil(() => opened.delivered.length == 1);
       await opened.client.commit('c1', 6);
       await settle();
-      expect(store.writes, isEmpty);
 
+      // The store would read fine now; this instance still does not read it again (TypeScript's
+      // `failed`): a reload keeping a mark started while frozen would skip a hole (PF below).
       store.failLoad = false;
       await reconnect(opened);
-      expect(store.loads, 2, reason: 'one retry, before the new connection\'s conn.sync');
-      expect(opened.client.cursorsFrozen, isFalse);
-      expect(opened.on('conn.sync').first.body['convSeqs'], <String, dynamic>{'c1': 6, 'c2': 10},
-          reason: 'snapshot merged with the commit made meanwhile (max)');
-      expect(store.writes, isNotEmpty, reason: 'written once the snapshot has been read');
-      expect(store.writes.every((ImCursorSnapshot s) => s.convSeqs['c2'] == 10), isTrue,
-          reason: 'c2 never disappeared from the store');
-      expect(store.persisted.convSeqs, <String, int>{'c1': 6, 'c2': 10});
+      expect(store.loads, 1, reason: 'no in-process reload');
+      expect(opened.client.cursorsFrozen, isTrue);
+      await opened.client.flushCursors();
+      await opened.client.disconnect();
+      await settle();
+      expect(store.writes, isEmpty, reason: 'a frozen instance writes nothing, for its whole life');
+      expect(store.persisted.convSeqs, <String, int>{'c1': 5, 'c2': 10});
     });
+
+    for (final bool commitWhileFrozen in <bool>[true, false]) {
+      test(
+          'P9 (failed load) PF: a live seq above a hole while frozen never carries the store over '
+          'it; the next cold start repairs it (commit ${commitWhileFrozen ? 'while frozen' : 'after the reconnect'})',
+          () async {
+        // The store holds c2 at 10; it fails to load once. 11 lands while we are away and is
+        // missed; 12 arrives live. Frozen, 12 is handed over with no gap check and starts a mark at
+        // 12 with nothing under it. Had the reconnect reloaded and kept that mark, the baseline
+        // (and the commit of 12) would pass 11, and 11 would never be asked for again.
+        final RecordingCursorStore store = RecordingCursorStore(
+          initial: const ImCursorSnapshot(convSeqs: <String, int>{'c1': 5, 'c2': 10}),
+          failLoad: true,
+        );
+        final Opened a = await openClient(manualGateway(), store: store);
+        a.replyResume(listing(<Map<String, dynamic>>[]));
+        await settle();
+        a.push('c2', 12);
+        await pumpUntil(() => a.delivered.length == 1);
+        if (commitWhileFrozen) await a.client.commit('c2', 12);
+
+        store.failLoad = false;
+        await reconnect(a);
+        a.replyResume(listing(
+          <Map<String, dynamic>>[conversationView('c2', maxSeq: 12, updatedAt: T + 1)],
+          gapsFrom: <String, dynamic>{'c2': 11},
+        ));
+        await settle(30);
+        for (final FakeRequest r in a.on('msg.sync')) {
+          a.reply(r, window('c2', r.body['fromSeq'] as int, r.body['toSeq'] as int));
+        }
+        await settle(30);
+        if (!commitWhileFrozen) await a.client.commit('c2', 12);
+        await a.client.flushCursors();
+        await settle();
+        expect(store.writes, isEmpty, reason: 'the store is never written by the frozen instance');
+        expect(store.persisted.convSeqs, <String, int>{'c1': 5, 'c2': 10});
+
+        // Cold start on the untouched store: 11 and 12 are repaired from c2's stored 10.
+        final Opened b = await openClient(manualGateway(), store: store);
+        expect(b.on('conn.sync').first.body['convSeqs'], <String, dynamic>{'c1': 5, 'c2': 10});
+        b.replyResume(listing(
+          <Map<String, dynamic>>[conversationView('c2', maxSeq: 12, updatedAt: T + 1)],
+          gapsFrom: <String, dynamic>{'c2': 11},
+        ));
+        await pumpUntil(() => b.on('msg.sync').isNotEmpty, because: 'c2 was not repaired');
+        final FakeRequest repair = b.on('msg.sync').first;
+        expect(repair.body['fromSeq'], 11);
+        expect(repair.body['toSeq'], 12);
+        b.reply(repair, window('c2', 11, 12));
+        await pumpUntil(() => b.delivered.length == 2);
+        expect(b.seqs, <int>[11, 12]);
+      });
+    }
   });
 
   group('repair retry ceiling (CONTRACT §5.10)', () {
