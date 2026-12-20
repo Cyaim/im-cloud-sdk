@@ -138,9 +138,10 @@ func makeOptions(
     maxRepairPages: Int = 16,
     maxResumePages: Int = 100,
     warningHandler: (@Sendable (String) -> Void)? = { _ in },
-    tokenProvider: (@Sendable () async -> String?)? = nil
+    tokenProvider: (@Sendable () async -> String?)? = nil,
+    repairTimers: (any ImRepairTimers)? = nil
 ) -> ImClientOptions {
-    ImClientOptions(
+    var options = ImClientOptions(
         endpoint: URL(string: "https://im.test")!,
         appId: "app-test",
         token: token,
@@ -162,6 +163,10 @@ func makeOptions(
         tokenProvider: tokenProvider,
         connector: connector
     )
+    // The same-connection repair retry (CONTRACT §5.10) runs on a real clock unless a test that makes
+    // repairs fail hands it a manual one, so that no retry can fire while it is asserting.
+    if let repairTimers { options.repairTimers = repairTimers }
+    return options
 }
 
 /// A cursor store a test can watch: it records every snapshot the SDK asked it to write, and can be

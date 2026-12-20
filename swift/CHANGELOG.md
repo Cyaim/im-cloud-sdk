@@ -13,6 +13,52 @@ First published release. The version is deliberately **0.9.0** rather than 1.0.0
 reserved for tiers 0 and 1 complete on all five SDKs, and until then the number would be a promise
 the family does not keep. Implements client contract **1.0**.
 
+### Changed (2026-12-20, delivery rules A–E — CONTRACT §5, §10 K1–K11 and P1–P10)
+
+Ported from the TypeScript reference (SDK commits 89bc1a0, b730c5c, 5b33aa1) and the second review
+of it. Behaviour visible to integrators:
+
+- **A — one baseline for every conversation.** On every reconnect `deliveredSeq` resets to
+  `max(committedSeq, what this process received without a gap)`, committed conversations included,
+  and the repair range is computed from it (it wins over the server's `gapsFrom`); duplicates in a
+  repair are judged against that mark. Within one process a reconnect no longer hands over again what
+  was handed over but not committed; a cold start still does.
+- **B — live first sight adopts at `seq − 1`, written before the message is handed over**, for a
+  pushed message and for the acknowledgement of your own send alike. Swift already wrote this entry;
+  it is now the contract, and a conversation adopted at 0 whose first live seq is 3 repairs 1 and 2
+  first ("known", not "deliveredSeq > 0").
+- **Own send above a hole repairs first.** An acknowledgement above `deliveredSeq + 1` repairs the
+  seqs below it on the same connection before moving the cursor (until now Swift advanced and left the
+  hole for the next reconnect).
+- **C — `conversationCursor` moves only when every repair of the run settled.** A repair has three
+  outcomes: settled (answered in full, oversized, or refused with a terminal code — handled like
+  oversized), retry (`isRetryable` or a transport failure), held (`1100`–`1102`, `1201`, `2101`,
+  `2102`: neither settled nor retried on this connection; the next run takes it).
+- **D — a failed repair is retried on the same connection**: `[mark + 1, max(deliveredSeq, toSeq)]`
+  taken when the retry runs, after 1 s doubling to 30 s, ±20 % around the capped base, no cap on
+  attempts, dropped when the socket leaves `open`, on `disconnect()` and on `logout()`. New session
+  event **`.gapRepairStillFailing(conversationId:toSeq:attempts:lastError:)`**, raised once per retry
+  when the wait reaches 30 s.
+- **E — `commit` never passes a hole.** A commit above the mark is held and lands whole when the mark
+  reaches it. A commit for a conversation with no record at all (before `connect()`) establishes its
+  position; `seed(_:)` now goes through `commit` and obeys the same rule.
+- `msg.sync`: a page that came back empty with `hasMore` read `limit` hidden rows — the mark crosses
+  `[cursor, cursor + limit − 1]` and the next page starts at `cursor + limit` (it used to jump to
+  `maxSeq + 1` and skip the rest of the range whenever `maxAutoRepairSeq` was above 500). A page that
+  only repeats what came before is the no-progress case and is declined like an oversized range.
+- Cursor store: a failed `save` stays pending and is retried on a timer (debounce interval, 1 s when
+  zero, doubling to 30 s) until it succeeds, and each failure is reported as the new session event
+  **`.cursorStoreSaveFailed(_:)`** (it used to be one warning line and left for the next unrelated
+  write). Nothing is written before the store has been loaded (P9), and nothing is retried after
+  `disconnect()` (P10).
+- Tests: `DeliveryRulesTests` (K1–K4, K7, K9, K11 ×2, five probes), `RepairOutcomesTests` (K5, K6,
+  K8, K10, the retry schedule, eleven probes, P1–P10, the ceiling report). Old assertions changed with
+  the contract: `deliveredResetsToCommittedOnReconnect` → `deliveredResetsToBaselineOnReconnect`
+  (§10 case 7); a commit above the established position is held; a committed conversation resets to
+  the mark; the skipped-to resume starts at 501; an adoption at 0 repairs 1 live; the all-hidden page
+  case; the short-page case uses a non-empty short page.
+- **Not compiled or run locally**: there is no Swift toolchain on the machine this was written on.
+
 ### Added (2026-10-29, single-chat ids)
 
 - **`singleConversationId(_:_:)`** — the id the server gives the single chat between two users,

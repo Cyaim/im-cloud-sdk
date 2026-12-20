@@ -94,4 +94,25 @@ public enum ImSessionEvent: Sendable, Hashable {
     /// A device in this state is indistinguishable from a broken push provider, and that
     /// misdiagnosis costs a support cycle every time.
     case pushTokenNotRegistered(provider: String, lastError: ImError?)
+
+    /// ``ImCursorStore/save(_:)`` failed. The snapshot stays pending and the SDK writes it again on
+    /// its own — after the debounce interval (1 s when that is zero), doubling per consecutive failure
+    /// to 30 s — until a write succeeds (CONTRACT §5.5). Raised on every failure: a store that has
+    /// silently stopped saving looks exactly like a working one until the next cold start, and a lost
+    /// adoption entry is a stretch of messages that cold start will skip.
+    ///
+    /// 游标写失败：保持待写、自己按退避重写，每次失败都报出来。
+    case cursorStoreSaveFailed(ImError)
+
+    /// A gap repair has been failing on this connection long enough for its retry to reach the 30 s
+    /// ceiling (CONTRACT §5.10). Raised once per retry, not every 30 s. The SDK keeps retrying while
+    /// the socket stays open, and the next `conn.sync` run takes the conversation over after a
+    /// reconnect; this is so that "this conversation cannot be repaired" is not invisible.
+    ///
+    /// - `toSeq`: the highest seq the retry is trying to reach.
+    /// - `attempts`: failed attempts so far, the first repair included.
+    /// - `lastError`: the most recent failure.
+    ///
+    /// 同连接补洞重试的退避到达 30 秒上限：报一次（每轮重试一次），之后照常重试。
+    case gapRepairStillFailing(conversationId: String, toSeq: Int64, attempts: Int, lastError: ImError)
 }

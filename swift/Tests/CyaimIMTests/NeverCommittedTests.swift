@@ -13,9 +13,10 @@ import Testing
 /// So the SDK resumes such a conversation from what this process received **contiguously**, and
 /// computes the repair range itself.
 ///
-/// Ported from `typescript/test/never-committed.test.ts`. One Swift difference: the live path writes
-/// a floor entry (`seq - 1`) at first sight, so a conversation first seen at seq 1 holds an entry of
-/// 0 — "never committed" here is that entry, not an absent one.
+/// Ported from `typescript/test/never-committed.test.ts`. The live path adopts a conversation it sees
+/// first at `seq - 1` (CONTRACT §5.5, rule B — what Swift did before the other four), so a
+/// conversation first seen at seq 1 holds an entry of 0 — "never committed" here is that entry, not
+/// an absent one.
 ///
 /// 从不 commit 的会话：重连时以本进程已收到的连续高水位为基线，补洞范围由 SDK 自算。
 @Suite("A conversation that is never committed")
@@ -105,7 +106,9 @@ struct NeverCommittedTests {
     func resumesFromBelowAHole() async throws {
         let server = OneConversationServer("c1")
         let gateway = MockGateway(responder: server.responder)
-        let client = ImClient(options: makeOptions(connector: gateway))
+        // The failed repair of 3 arms a same-connection retry (CONTRACT §5.10); its clock never moves
+        // here, so the reconnect is what repairs 3 — the case this test is about.
+        let client = ImClient(options: makeOptions(connector: gateway, repairTimers: ManualRepairTimers()))
         let messages = Collector(client.messages())
 
         let first = try await Self.open(client, gateway)
@@ -200,7 +203,7 @@ struct NeverCommittedTests {
         await client.disconnect()
     }
 
-    @Test("an adoption at zero owes everything from 1, even when 2 arrives first")
+    @Test("an adoption at zero owes everything from 1, and 2 arriving first repairs it at once")
     func adoptionAtZeroOwesFromOne() async throws {
         let server = OneConversationServer("empty")
         server.create()
@@ -213,30 +216,44 @@ struct NeverCommittedTests {
         _ = await waitUntil("the adoption at zero") { store.current.convSeqs["empty"] == 0 }
 
         // "A record of 0" is not "no record": with no record 2 would start the mark and 1 would be
-        // lost for good.
+        // lost for good. The conversation is known, so 2 reveals a gap of 1 and the live path repairs
+        // it before handing 2 over (CONTRACT §5.7 — "known", not "deliveredSeq > 0"). Until
+        // 2026-12-20 the live path did no gap check at deliveredSeq 0: 2 came alone, 1 waited for the
+        // next reconnect, and that reconnect handed 2 over a second time ([2, 1, 2]).
         server.land(through: 2)
         Self.push(first, "empty", [2])
-        _ = await waitUntil("2") { messages.count == 1 }
-        #expect(await client.receivedSeq(in: "empty") == 0, "1 is still owed")
+        _ = await waitUntil("1, then 2") { messages.count == 2 }
+        let live = try #require(first.requests(for: "msg.sync").first)
+        #expect(live["fromSeq"]?.intValue == 1)
+        #expect(live["toSeq"]?.intValue == 1)
+        #expect(messages.items.map(\.seq) == [1, 2])
+        #expect(await client.receivedSeq(in: "empty") == 2)
 
+        // Nothing is owed after a reconnect.
         let second = try await Self.reconnect(gateway)
-        _ = await waitUntil("1 repaired") { messages.count == 3 }
-        let repair = try #require(second.requests(for: "msg.sync").first)
-        #expect(repair["fromSeq"]?.intValue == 1)
-        #expect(repair["toSeq"]?.intValue == 2)
-        #expect(messages.items.map(\.seq) == [2, 1, 2])
+        await settle()
+        #expect(second.requests(for: "msg.sync").isEmpty)
+        #expect(messages.items.map(\.seq) == [1, 2])
 
         await client.disconnect()
     }
 
-    @Test("does not move the mark past a page that returned nothing but said hasMore")
-    func emptyPageWithMoreDoesNotMoveTheMark() async throws {
-        // An all-hidden page falls back to `maxSeq` for its next cursor, and that is the
-        // conversation's maximum, not how far the page scanned. Moving the mark to it would step over
-        // seqs nobody has read; leaving it costs one more repair on the next reconnect.
+    @Test("moves the mark over a page that returned nothing but said hasMore by exactly what the page read")
+    func emptyPageWithMoreMovesTheMarkByWhatItRead() async throws {
+        // An all-hidden page with `hasMore` read `limit` raw rows from its cursor (CONTRACT §5.9): every
+        // seq in [cursor, cursor + limit − 1] is hidden, so the mark crosses that span — and not one
+        // seq further. Until 2026-12-20 the next cursor was `maxSeq + 1` (the conversation's maximum,
+        // not how far the page read) and the mark stayed put; that skipped the rest of the range for
+        // good whenever `maxAutoRepairSeq` was above 500. (The old version of this case answered a
+        // span of 8 with an empty page and `hasMore`, which a real server cannot do.)
         let server = OneConversationServer("c1")
         let gateway = MockGateway(responder: server.responder)
-        let client = ImClient(options: makeOptions(connector: gateway))
+        let client = ImClient(options: makeOptions(
+            connector: gateway,
+            requestTimeout: .seconds(30),
+            maxAutoRepairSeq: 1000,
+            repairTimers: ManualRepairTimers()
+        ))
         let messages = Collector(client.messages())
 
         let first = try await Self.open(client, gateway)
@@ -244,22 +261,28 @@ struct NeverCommittedTests {
         Self.push(first, "c1", [1, 2])
         _ = await waitUntil("two live messages") { messages.count == 2 }
 
-        server.land(through: 10)
+        // Page 1 of [3, 600] (limit 500) comes back empty with `hasMore`; page 2 is left unanswered.
+        server.land(through: 600)
         server.setEmptyPagesWithMore(true)
+        server.holdSync(number: 2)
         let second = try await Self.reconnect(gateway)
-        _ = await waitUntil("the repair") { !second.requests(for: "msg.sync").isEmpty }
-        await settle()
-        #expect(second.requests(for: "msg.sync").first?["fromSeq"]?.intValue == 3)
-        #expect(await client.receivedSeq(in: "c1") == 2, "the mark stayed below what was never read")
+        _ = await waitUntil("page 2") { second.requests(for: "msg.sync").count == 2 }
+        let pages = second.requests(for: "msg.sync")
+        #expect(pages[0]["fromSeq"]?.intValue == 3)
+        #expect(pages[0]["limit"]?.intValue == 500)
+        #expect(pages[1]["fromSeq"]?.intValue == 503, "the next page starts after what was read")
+        #expect(await client.receivedSeq(in: "c1") == 502, "the mark crossed exactly the hidden span")
 
+        // The socket dies with page 2 unanswered: the next run resumes from the mark, 502 — not 2,
+        // not 600.
         server.setEmptyPagesWithMore(false)
         let third = try await Self.reconnect(gateway)
-        _ = await waitUntil("the stretch, this time") { messages.count == 10 }
+        _ = await waitUntil("the rest of the stretch") { messages.count == 100 }
 
         let repair = try #require(third.requests(for: "msg.sync").first)
-        #expect(repair["fromSeq"]?.intValue == 3)
-        #expect(repair["toSeq"]?.intValue == 10)
-        #expect(messages.items.map(\.seq) == Array(Int64(1) ... 10))
+        #expect(repair["fromSeq"]?.intValue == 503)
+        #expect(repair["toSeq"]?.intValue == 600)
+        #expect(messages.items.map(\.seq) == [1, 2] + Array(Int64(503) ... 600))
 
         await client.disconnect()
     }
@@ -289,16 +312,19 @@ struct NeverCommittedTests {
         let second = try await Self.reconnect(gateway)
         _ = await waitUntil("the repair") { !second.requests(for: "msg.sync").isEmpty }
 
+        // The skip committed 499; 500 was handed over and is the mark. The baseline is max(499, 500),
+        // so the self-computed range starts at 501 and beats the server's gapsFrom of 500 (CONTRACT
+        // §5.6 step 4). Until 2026-12-20 this asserted fromSeq 500 — 500 handed over a second time.
         let repair = try #require(second.requests(for: "msg.sync").first)
-        #expect(repair["fromSeq"]?.intValue == 500)
+        #expect(repair["fromSeq"]?.intValue == 501)
         #expect(repair["toSeq"]?.intValue == 502)
         #expect(await client.committedSeq(in: "c1") == 499)
 
         await client.disconnect()
     }
 
-    @Test("a conversation adopted above zero keeps redelivering past its committed seq")
-    func adoptedConversationKeepsAtLeastOnce() async throws {
+    @Test("a conversation adopted above zero resets to the mark, not back to its committed seq")
+    func adoptedConversationResetsToTheMark() async throws {
         let server = OneConversationServer("c1")
         server.land(through: 50)
         let gateway = MockGateway(responder: server.responder)
@@ -314,17 +340,21 @@ struct NeverCommittedTests {
         _ = await waitUntil("two live messages") { messages.count == 2 }
         #expect(await client.receivedSeq(in: "c1") == 52)
 
-        // Committed above zero: the semantics are unchanged — everything past the committed seq
-        // comes back after a reconnect, from the server's own gap report.
+        // One baseline for every conversation (CONTRACT §5.2(2), rule A): max(committedSeq 50, mark
+        // 52). Within one process what was handed over is not handed over again because the socket
+        // reconnected, and the self-computed range beats the server's gapsFrom of 51. Until
+        // 2026-12-20 a committed conversation reset to committedSeq and this asserted
+        // [51, 52, 51, 52, 53]. A cold start still replays from 51 (K3).
         server.land(through: 53)
         let second = try await Self.reconnect(gateway)
-        _ = await waitUntil("the redelivery") { messages.count == 5 }
+        _ = await waitUntil("the new message") { messages.count == 3 }
+        await settle()
 
         let repair = try #require(second.requests(for: "msg.sync").first)
-        #expect(repair["fromSeq"]?.intValue == 51)
+        #expect(repair["fromSeq"]?.intValue == 53)
         #expect(repair["toSeq"]?.intValue == 53)
-        #expect(messages.items.map(\.seq) == [51, 52, 51, 52, 53])
-        #expect(await client.committedSeq(in: "c1") == 50)
+        #expect(messages.items.map(\.seq) == [51, 52, 53])
+        #expect(await client.committedSeq(in: "c1") == 50, "the reset commits nothing")
 
         await client.disconnect()
     }
@@ -341,7 +371,11 @@ struct NeverCommittedTests {
         // handed over, and nothing owed afterwards.
         let server = OneConversationServer("c1")
         let gateway = MockGateway(responder: server.responder)
-        let client = ImClient(options: makeOptions(connector: gateway, requestTimeout: .seconds(30)))
+        let client = ImClient(options: makeOptions(
+            connector: gateway,
+            requestTimeout: .seconds(30),
+            repairTimers: ManualRepairTimers()
+        ))
         let messages = Collector(client.messages())
 
         let first = try await Self.open(client, gateway)
@@ -382,20 +416,32 @@ struct NeverCommittedTests {
         // of 1…12 must hand over every seq — judging against `delivered` alone would keep only 5 and
         // 13 and then step the mark over the rest. The entry of 0 also means no `seq - 1` floor is
         // written for 5, so 1…4 are not skipped either.
+        //
+        // Since 2026-12-20 the conversation is known at 0, so 5 reveals a live gap of 1…4 (CONTRACT
+        // §5.7); that live repair fails here and 5 is handed over with the mark still at its base of 0
+        // — the state the case is about. (Until then the live path did no gap check at deliveredSeq 0
+        // and the live repair did not happen; the resume repair and its judgement are unchanged.) The
+        // repair clock never moves, so the same-connection retry does not run.
         let server = OneConversationServer("c1")
         let store = RecordingCursorStore(convSeqs: ["c1": 0])
         let gateway = MockGateway(responder: server.responder)
         let client = ImClient(options: makeOptions(
             connector: gateway,
             requestTimeout: .seconds(30),
-            cursorStore: store.store
+            cursorStore: store.store,
+            repairTimers: ManualRepairTimers()
         ))
         let messages = Collector(client.messages())
 
         let first = try await Self.open(client, gateway)
         server.land(through: 5)
+        server.setFailingSync(true)
         Self.push(first, "c1", [5])
         _ = await waitUntil("5") { messages.count == 1 }
+        let live = try #require(first.requests(for: "msg.sync").first)
+        #expect(live["fromSeq"]?.intValue == 1, "known at 0: 5 owes 1…4")
+        #expect(live["toSeq"]?.intValue == 4)
+        server.setFailingSync(false)
         #expect(await client.committedSeq(in: "c1") == 0, "an entry of 0 gets no first-sight floor")
         #expect(await client.receivedSeq(in: "c1") == 0, "no mark: 5 is not the start of an adopted-at-0 run")
 
@@ -433,7 +479,11 @@ struct NeverCommittedTests {
         server.setFailingSync(true)
         let store = RecordingCursorStore()
         let gateway = MockGateway(responder: server.responder)
-        let client = ImClient(options: makeOptions(connector: gateway, cursorStore: store.store))
+        let client = ImClient(options: makeOptions(
+            connector: gateway,
+            cursorStore: store.store,
+            repairTimers: ManualRepairTimers()
+        ))
         let messages = Collector(client.messages())
 
         let first = try await Self.open(client, gateway)
@@ -448,7 +498,7 @@ struct NeverCommittedTests {
         #expect(await client.receivedSeq(in: "c1") == 8, "a seq past a hole does not move it")
         #expect(await client.highestSeq(in: "c1") == 10)
 
-        // Only the first-sight floor (seq - 1) is ever written; the mark itself is memory only.
+        // Only the live first-sight adoption (seq - 1) is ever written; the mark itself is memory only.
         #expect(store.current.convSeqs["c1"] == 6)
         #expect(store.savedSnapshots.allSatisfy { ($0.convSeqs["c1"] ?? 6) == 6 })
 
@@ -489,6 +539,8 @@ final class OneConversationServer: @unchecked Sendable {
     private var resumes = 0
     private var holdResumeNumber: Int?
     private var held: SentRequest?
+    private var syncs = 0
+    private var holdSyncNumber: Int?
 
     init(_ conversationId: String) {
         self.conversationId = conversationId
@@ -544,6 +596,13 @@ final class OneConversationServer: @unchecked Sendable {
     func holdResume(number: Int) {
         lock.lock()
         holdResumeNumber = number
+        lock.unlock()
+    }
+
+    /// Leaves the `number`-th `msg.sync` (1-based, counted across sockets) unanswered for good.
+    func holdSync(number: Int) {
+        lock.lock()
+        holdSyncNumber = number
         lock.unlock()
     }
 
@@ -603,6 +662,11 @@ final class OneConversationServer: @unchecked Sendable {
         else { return }
 
         lock.lock()
+        syncs += 1
+        if syncs == holdSyncNumber {
+            lock.unlock()
+            return
+        }
         let fails = failingSync || failingSyncEndingAt == to
         let emptyWithMore = emptyPagesWithMore
         let newest = maxSeq

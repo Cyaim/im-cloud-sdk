@@ -45,7 +45,8 @@ import Foundation
 /// ```
 ///
 /// Delivery is **at-least-once**: a message you were handed but never committed comes back after a
-/// reconnect. Be idempotent on `messageId`.
+/// cold start, and a gap repair can hand a message above the gap over a second time. Within one
+/// process a reconnect does not replay what was already handed over. Be idempotent on `messageId`.
 ///
 /// 客户端必须做、而多数自研客户端没做的两件事：按会话记录已见的最大 seq 以补洞，
 /// 以及单独维护一份"应用已落库"的持久游标——冷启动上报的是后者，否则关闭期间的消息会被静默跳过。
@@ -86,9 +87,11 @@ public actor ImClient {
 
     /// Highest `seq` handed to the application in **this process**, per conversation.
     ///
-    /// In memory only. Used for gap detection and duplicate suppression, and reset to
-    /// ``committed`` on every connect so that redelivery actually reaches the application instead
-    /// of being dropped as duplicate by the very cursor that was too far ahead.
+    /// In memory only. Used for gap detection and duplicate suppression, and reset to the baseline
+    /// `max(committed, mark)` on every connect (CONTRACT §5.2(2)) so that a repair actually reaches
+    /// the application instead of being dropped as duplicate by the very cursor that was too far
+    /// ahead — and so that what was handed over is not handed over again merely because the socket
+    /// reconnected.
     private var delivered: [String: Int64] = [:]
 
     /// Highest `seq` the application has told us it has **durably stored**, per conversation.
@@ -126,6 +129,73 @@ public actor ImClient {
     private var saveIsPending = false
     private var flushTask: Task<Void, Never>?
     private var warnedAboutVolatileStore = false
+
+    /// True once ``loadCursorsIfNeeded()`` has finished — succeeded, failed, or refused a foreign
+    /// snapshot. Until then nothing is written: a commit made before the first connect (an
+    /// application re-deriving its cursors) would otherwise write a snapshot holding only that one
+    /// entry over a store that holds every other conversation's position (CONTRACT §5.2(4), P9).
+    ///
+    /// 加载完成之前不写存储：否则连接前的一次 commit 会用只含它一条的快照盖掉存储里其余会话的位置。
+    private var cursorsLoadFinished = false
+
+    /// Consecutive failed saves, for the write retry's backoff (CONTRACT §5.5).
+    private var cursorWriteFailures = 0
+
+    /// Set by ``disconnect()``: from then on a failed save is not retried on a timer. A client that is
+    /// gone must not write its old snapshot over what a newer client on the same store wrote, or back
+    /// into a store the application cleared on logout (P10).
+    private var cursorWritesStopped = false
+
+    /// Commits the application asked for that are above the mark, held until it reaches them
+    /// (CONTRACT §5.2(4), rule E). Memory only.
+    ///
+    /// 高于 mark 的提交先记下，mark 追上之后整笔落下。
+    private var pendingCommits: [String: Int64] = [:]
+
+    // MARK: Same-connection repair retry (CONTRACT §5.10)
+
+    /// One conversation's pending retry. One entry per conversation: a second failure while one is
+    /// pending only raises its `toSeq`.
+    private struct RepairRetry {
+        /// Identifies this entry, so a timer that fires for a replaced or dropped entry does nothing.
+        let id: UInt64
+        /// 1-based number of the retry this entry will run next; also the failed attempts so far.
+        var attempt: Int
+        /// Highest `toSeq` of the failed repairs folded into this entry.
+        var toSeq: Int64
+        /// The socket it belongs to (``ImConnection/sessionGeneration``); a retry never outlives it.
+        let epoch: UInt64
+        /// The pending timer, or nil while the retry waits on (or runs on) the work lane.
+        var handle: (any ImRepairTimerHandle)?
+        /// The most recent failure, for the one report at the backoff ceiling.
+        var lastError: (any Error)?
+        /// Whether this entry has reported reaching the 30 s ceiling — once per entry.
+        var reportedCeiling: Bool
+    }
+
+    private enum RepairOutcome: Sendable {
+        /// The server answered the window in full, it was declined as oversized, or it was refused
+        /// with a terminal code (handled exactly as oversized). Nothing is owed.
+        case settled
+        /// A retryable code or a transport failure: retried on this connection with backoff.
+        case retry
+        /// A held code (§7.3): neither settled nor retried here — the next `conn.sync` run takes it.
+        case held
+    }
+
+    /// Refusals that neither settle a repair nor are retried on the same connection (CONTRACT §7.3,
+    /// "held for the SDK's own repair" — the one definition): `1100`–`1102` (a fresh token cures
+    /// them), `1201` AppDisabled, `2101` AppSuspended, `2102` AppDeleted (an operator, a payment or a
+    /// restore brings the application back, and its messages are still on the server). Numeric on
+    /// purpose, as in TypeScript: `2101` / `2102` are named in no client SDK's error table yet, and
+    /// the parity guard requires a code two SDKs name to be named by all five.
+    ///
+    /// 补洞的 held 码（契约 §7.3 一处定义）：1100–1102、1201、2101、2102——既不 settle，也不在本连接重试。
+    private static let repairHeldCodes: Set<Int> = [1100, 1101, 1102, 1201, 2101, 2102]
+
+    private var repairRetries: [String: RepairRetry] = [:]
+    private var lastRepairError: [String: any Error] = [:]
+    private var nextRepairRetryId: UInt64 = 0
 
     // MARK: Push
 
@@ -175,6 +245,9 @@ public actor ImClient {
         case incoming(ImMessage)
         case resume
         case sent(conversationId: String, seq: Int64)
+        /// A same-connection repair retry whose timer fired (CONTRACT §5.10). On the lane, so it never
+        /// runs concurrently with another repair of the conversation.
+        case retryRepair(conversationId: String, retryId: UInt64)
     }
 
     // MARK: - Init
@@ -432,6 +505,9 @@ public actor ImClient {
     /// post-connect burst can land before the client knows what this device already holds.
     public func connect() async throws {
         await loadCursorsIfNeeded()
+        // Whatever was committed before the load (an application re-deriving its cursors) has been
+        // merged with the snapshot by now, and is written at once rather than waiting for a debounce.
+        await flushCursors()
         start()
         try await connection.connect()
     }
@@ -449,6 +525,13 @@ public actor ImClient {
         pumps.removeAll()
         isStarted = false
 
+        // The socket the pending repair retries were for is going away; the next run of a new client
+        // takes over (CONTRACT §5.10).
+        dropRepairRetries()
+
+        // One last write, tried once and reported as usual if it fails — but never retried on a timer
+        // after this point (P10).
+        cursorWritesStopped = true
         flushTask?.cancel()
         flushTask = nil
         await flushCursors()
@@ -478,6 +561,7 @@ public actor ImClient {
         // The received mark belongs to this account's session and is never persisted; it must not
         // make another account's conversations look known.
         received.removeAll()
+        pendingCommits.removeAll()
         await disconnect()
     }
 
@@ -537,17 +621,46 @@ public actor ImClient {
     /// A seq of 0 or below is ignored by the same guard: nothing at seq 0 was ever stored, and a
     /// chat-room message (`seq` 0, `r_<roomId>`) committed by an application that commits everything
     /// it stores must not register the room as a conversation and send it in every `conn.sync`.
+    ///
+    /// **Never past a hole** (CONTRACT §5.2(4), rule E). A commit above what this process received
+    /// contiguously is held, and lands — whole — when the hole below it has been repaired; until then
+    /// the stored and reported value does not move at all. Without this, a failed repair whose later
+    /// messages were handed over and committed, followed by a crash, cold-starts from above the hole
+    /// and the hole is lost for good. For a conversation the SDK has no record of at all (no stored
+    /// entry, nothing received — say, before the first ``connect()``), the commit establishes the
+    /// position and the next `conn.sync` run repairs from above it; nothing is written to the store
+    /// before it has been loaded.
+    ///
+    /// 提交不越过洞：高于连续已收到的提交先记下，洞补上之后整笔落下。没有任何记录的会话，commit 直接确立位置。
     public func commit(_ conversationId: String, seq: Int64) {
         guard seq > (committed[conversationId] ?? 0) else { return }
 
-        committed[conversationId] = seq
-
-        // The invariant is committed <= delivered. An application re-deriving cursors from its own
-        // store may legitimately commit past what this process has delivered.
-        if seq > (delivered[conversationId] ?? 0) {
-            delivered[conversationId] = seq
+        guard let mark = receivedBase(conversationId) else {
+            // No record at all — no snapshot entry, nothing received by this process. There is no mark
+            // for the commit to be above and no hole the SDK knows of, so it establishes the position
+            // the way an adoption does. Holding it instead would let the resume run treat the
+            // conversation as first sight, adopt the server's `maxSeq` and drop everything between.
+            // 没有任何记录：直接确立位置（像一次采纳），不挂起。
+            committed[conversationId] = seq
+            if seq > (delivered[conversationId] ?? 0) {
+                delivered[conversationId] = seq
+            }
+            pendingCommits[conversationId] = nil
+            scheduleSave()
+            return
         }
 
+        if seq > mark {
+            if seq > (pendingCommits[conversationId] ?? 0) {
+                pendingCommits[conversationId] = seq
+            }
+            return
+        }
+
+        committed[conversationId] = seq
+        if seq >= (pendingCommits[conversationId] ?? 0) {
+            pendingCommits[conversationId] = nil
+        }
         scheduleSave()
     }
 
@@ -573,6 +686,11 @@ public actor ImClient {
     /// Memory only; not reset on reconnect. Internal: it exists for the tests of CONTRACT §5.2.
     func receivedSeq(in conversationId: String) -> Int64 {
         received[conversationId] ?? 0
+    }
+
+    /// A commit still waiting for the mark (CONTRACT §5.2(4)), or 0. Internal: for the tests.
+    func pendingCommitSeq(in conversationId: String) -> Int64 {
+        pendingCommits[conversationId] ?? 0
     }
 
     /// The snapshot as it stands right now — what would be written if the store were flushed,
@@ -622,9 +740,10 @@ public actor ImClient {
     /// > indistinguishable from a fresh install, which is the failure mode this whole area exists
     /// > to prevent.
     public func seed(_ cursors: [String: Int64], conversationCursor: Int64 = 0) {
+        // Through `commit`, so a seed obeys the same rules (CONTRACT §5.2(4)): it establishes the
+        // position of a conversation with no record, and never carries a known one over a hole.
         for (conversationId, seq) in cursors {
-            if seq > (committed[conversationId] ?? 0) { committed[conversationId] = seq }
-            if seq > (delivered[conversationId] ?? 0) { delivered[conversationId] = seq }
+            commit(conversationId, seq: seq)
         }
 
         self.conversationCursor = max(self.conversationCursor, conversationCursor)
@@ -633,6 +752,9 @@ public actor ImClient {
     private func loadCursorsIfNeeded() async {
         guard !cursorsLoaded else { return }
         cursorsLoaded = true
+        // `cursorsLoaded` is set on the way in, so it cannot say "the load is over": a write before
+        // that point would replace the stored snapshot with whatever little is in memory (P9).
+        defer { cursorsLoadFinished = true }
 
         // Not asked of the store: only the SDK's own in-memory store is volatile, because a store
         // that could declare itself volatile could also switch this warning off.
@@ -734,16 +856,49 @@ public actor ImClient {
 
     /// Writes the snapshot now. Called before every `conn.sync`, after every adoption, on
     /// ``enterBackground()`` and on ``disconnect()``.
+    ///
+    /// Nothing is written before the store has been loaded (P9) — the change stays pending and
+    /// ``connect()`` writes it right after the load has merged it with the snapshot.
     private func flushCursors() async {
-        guard cursorsUsable, saveIsPending else { return }
+        guard cursorsUsable, cursorsLoadFinished, saveIsPending else { return }
         saveIsPending = false
 
         do {
             try await options.cursorStore.save(cursorSnapshot())
+            cursorWriteFailures = 0
         } catch {
-            // Worth one line and nothing more: a save that failed costs redelivery of whatever was
-            // in it, which the application is already required to tolerate.
+            // Leave it pending, retry on a timer of our own, and say so (CONTRACT §5.5). "The next
+            // flush retries" is not enough: a live first-sight adoption may be the only write for a
+            // long time, and a process killed before any other write cold-starts with no entry,
+            // adopts a newer `maxSeq` and loses what landed in between.
+            // 写失败：保持待写、自己安排重试（不等下一次无关的写），并照样报出。
+            saveIsPending = true
+            cursorWriteFailures += 1
+
+            let failure = ImError(
+                code: .internalError,
+                message: "cursor store save failed: \(error)",
+                target: "im.cursorStore.save"
+            )
             ImLog.warn("could not save cursors: \(error)", using: options.warningHandler)
+            sessionHub.yield(.cursorStoreSaveFailed(failure))
+            scheduleWriteRetry()
+        }
+    }
+
+    /// After a failed write: try again after the debounce interval (1 s when that is zero), doubling
+    /// per consecutive failure to 30 s, until a write succeeds. Shares ``flushTask`` with the
+    /// debounce — a pending one already covers it. Never after ``disconnect()`` (P10).
+    private func scheduleWriteRetry() {
+        guard !cursorWritesStopped, flushTask == nil else { return }
+
+        let base = options.cursorFlushInterval > .zero ? options.cursorFlushInterval : .seconds(1)
+        let doublings = min(max(cursorWriteFailures - 1, 0), 16)
+        let delay = min(base * (1 << doublings), Duration.seconds(30))
+
+        flushTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            await self?.flushIfPending()
         }
     }
 
@@ -1073,6 +1228,8 @@ public actor ImClient {
                 await client.resume()
             case .sent(let conversationId, let seq):
                 await client.recordSent(conversationId, seq: seq)
+            case .retryRepair(let conversationId, let retryId):
+                await client.runRepairRetry(conversationId, retryId: retryId)
             }
         }
     }
@@ -1110,15 +1267,26 @@ public actor ImClient {
     ///
     /// Push registration deliberately does *not* go on the work lane: it touches no cursor, and
     /// putting a round trip in front of the resume would delay every missed message by it.
+    ///
+    /// Every transition *out of* `open` drops the pending same-connection repair retries (CONTRACT
+    /// §5.10): the socket they were for is gone, and the next run takes the conversations over.
     private static func pumpStates(
         _ states: AsyncStream<ConnectionState>,
         into work: AsyncStream<Work>.Continuation,
         notifying client: ImClient
     ) async {
-        for await state in states where state == .open {
-            work.yield(.resume)
-            await client.socketDidOpen()
+        for await state in states {
+            if state == .open {
+                work.yield(.resume)
+                await client.socketDidOpen()
+            } else {
+                await client.socketLeftOpen()
+            }
         }
+    }
+
+    private func socketLeftOpen() {
+        dropRepairRetries()
     }
 
     private func socketDidOpen() {
@@ -1150,61 +1318,70 @@ public actor ImClient {
             return
         }
 
-        let known = delivered[message.conversationId] ?? 0
-
-        // Already seen. Duplicates are routine after a reconnect replay and must be silent.
-        if message.seq <= known {
-            return
+        if await advanceTo(message.conversationId, seq: message.seq) {
+            emit(message)
         }
-
-        if known > 0, message.seq > known + 1 {
-            // A gap. Repair it *before* delivering this message, so the application never sees a
-            // conversation jump forward and then fill in behind it.
-            await repair(message.conversationId, from: known + 1, to: message.seq - 1)
-        } else if known == 0, cursorsUsable, committed[message.conversationId] == nil {
-            // First sight of a conversation on the live path.
-            //
-            // Adopt at `seq - 1`: we take responsibility for everything before this message —
-            // there is no UI showing it, and replaying a stranger's whole history into a
-            // conversation the user has never opened helps nobody — but *not* for the message
-            // itself, which the application still has to commit.
-            //
-            // Recording an entry at all is the point. Without one, the next cold start sees no
-            // entry for this conversation, adopts whatever `maxSeq` has become by then, and
-            // silently drops everything in between. That is the original bug, arriving by a
-            // different door.
-            let floor = max(message.seq - 1, 0)
-            committed[message.conversationId] = floor
-            delivered[message.conversationId] = floor
-            saveIsPending = true
-            await flushCursors()
-        }
-
-        delivered[message.conversationId] = max(delivered[message.conversationId] ?? 0, message.seq)
-        noteReceived(message.conversationId, seq: message.seq)
-        emit(message)
     }
 
     /// Records a seq this device produced, so the server's echo is not mistaken for a gap.
     ///
-    /// Goes through the work lane rather than being written inline by ``send(_:)``, so it cannot
-    /// interleave with a repair at an `await` point and make the repaired messages look like
-    /// duplicates.
+    /// Goes through the work lane and ``advanceTo(_:seq:)`` exactly like a pushed message (CONTRACT
+    /// §5.5): an acknowledgement above `deliveredSeq + 1` means other people's messages landed below
+    /// ours, and they are repaired and handed over **before** the cursor moves. Advancing first, as
+    /// this did until 2026-12-20, made the next live message look contiguous and left the hole for a
+    /// reconnect that might be hours away. First sight is adopted at `seq − 1` here too.
+    ///
+    /// It does **not** commit: the application has not stored the message yet. `send` does not wait
+    /// for this — the server has accepted the message, and making the caller's send wait behind a
+    /// repair would turn a hole into a slow send. A commit of the sent seq that arrives first is held
+    /// until the mark reaches it (§5.2(4)).
     private func recordSent(_ conversationId: String, seq: Int64) async {
         guard seq > 0 else { return }
+        _ = await advanceTo(conversationId, seq: seq)
+    }
 
-        if cursorsUsable, committed[conversationId] == nil {
-            // Same reasoning as first sight on the live path: an entry has to exist, and this
-            // message is not committed until the application says so.
-            committed[conversationId] = max(seq - 1, 0)
-            saveIsPending = true
+    /// Brings a conversation up to a seq learned live — a pushed message, or the acknowledgement of
+    /// this device's own send — and says whether that seq is new. One implementation for both, so the
+    /// two cannot drift (CONTRACT §5.5, §5.7):
+    ///
+    /// - **First sight** (no snapshot entry, nothing received by this process): adopt at `seq − 1` and
+    ///   flush that write **before** anything is handed over (rule B). Without the entry the next cold
+    ///   start adopts a newer `maxSeq` and drops whatever landed while the process was away. Not done
+    ///   while the store is unusable (§5.8) — then the seq simply starts the mark.
+    /// - **Known, and above `deliveredSeq + 1`**: repair the hole first, deliver it, then advance.
+    ///   "Known" is not "`deliveredSeq > 0`": a conversation adopted at 0 whose first live seq is 3
+    ///   owes 1 and 2.
+    ///
+    /// 实时首见：先按 seq−1 采纳并刷盘，再交出；已知会话跳号（推送的消息或自己发送的回执都一样）：先补下面的洞，再推进。
+    private func advanceTo(_ conversationId: String, seq: Int64) async -> Bool {
+        if !knows(conversationId), cursorsUsable {
+            adopt(conversationId, at: seq - 1)
             await flushCursors()
         }
 
-        if seq > (delivered[conversationId] ?? 0) {
-            delivered[conversationId] = seq
+        let deliveredSoFar = delivered[conversationId] ?? 0
+
+        // Already seen. Duplicates are routine after a reconnect replay and must be silent.
+        if seq <= deliveredSoFar {
+            return false
         }
-        noteReceived(conversationId, seq: seq)
+
+        if knows(conversationId), seq > deliveredSoFar + 1 {
+            // A gap. Repair it *before* delivering this message, so the application never sees a
+            // conversation jump forward and then fill in behind it. Whatever the outcome, this message
+            // is handed over: a failed repair is retried on this connection (§5.10), and the mark —
+            // not `deliveredSeq` — keeps the hole owed (§5.2(2)).
+            _ = await repair(conversationId, from: deliveredSoFar + 1, to: seq - 1)
+
+            // The repair may have skipped past this message (an oversized gap moves the cursor to the
+            // far end), in which case it is now a duplicate.
+            if seq <= (delivered[conversationId] ?? 0) {
+                return false
+            }
+        }
+
+        markDelivered(conversationId, seq: seq)
+        return true
     }
 
     /// Pulls `[fromSeq, toSeq]` and delivers it in order, paging until the server says it is done.
@@ -1214,14 +1391,18 @@ public actor ImClient {
     /// it. `MessageService.SyncAsync` clamps `limit` to 500 and computes `hasMore` on the raw window
     /// *before* per-user hidden messages are filtered out, so `messages` can be shorter than
     /// `limit` — even empty — while `hasMore` is true. Loop on `hasMore`, never on `messages.count`.
-    private func repair(_ conversationId: String, from fromSeq: Int64, to toSeq: Int64) async {
-        guard toSeq - fromSeq + 1 > 0 else { return }
+    ///
+    /// Says what it came to (``RepairOutcome``) rather than swallowing a failure: the resume run
+    /// needs it to decide whether `conversationCursor` may move (§5.6 steps 8–9), and ``repair(_:from:to:)``
+    /// to decide whether to retry on this connection (§5.10).
+    private func repairRange(_ conversationId: String, from fromSeq: Int64, to toSeq: Int64) async -> RepairOutcome {
+        guard toSeq - fromSeq + 1 > 0 else { return .settled }
 
         guard toSeq - fromSeq + 1 <= options.maxAutoRepairSeq else {
             // Too far behind to backfill message by message. Replaying fifty thousand messages into
             // a UI helps nobody, and doing it on a phone on cellular helps less.
             await decline(conversationId, from: fromSeq, to: toSeq)
-            return
+            return .settled
         }
 
         var cursor = fromSeq
@@ -1235,8 +1416,11 @@ public actor ImClient {
                 // Falling through to the oversized behaviour keeps the cursor honest and tells the
                 // application that this stretch needs a reload.
                 await decline(conversationId, from: cursor, to: toSeq)
-                return
+                return .settled
             }
+
+            // The server clamps to 500 whatever we ask, so asking for more is asking for silence.
+            let limit = min(toSeq - cursor + 1, 500)
 
             let result: SyncMessagesResult
             do {
@@ -1244,15 +1428,13 @@ public actor ImClient {
                     conversationId: conversationId,
                     fromSeq: cursor,
                     toSeq: toSeq,
-                    limit: Int(min(toSeq - cursor + 1, 500)),
+                    limit: Int(limit),
                     ascending: true
                 ))
             } catch {
-                // The repair failed — the socket died mid-fetch, or the range has aged out of
-                // storage. The caller still delivers the message that exposed the gap, because a
-                // conversation frozen at yesterday's message is a worse failure than one missing a
-                // few in the middle, and the cursor stays where it was so the next connect retries.
-                return
+                // Leave the gap rather than stalling the conversation — but say what kind of failure
+                // it was. Pages already handed over stay handed over; the mark kept them contiguous.
+                return await classifyRepairFailure(conversationId, from: cursor, to: toSeq, error: error)
             }
 
             var pageHighest: Int64 = 0
@@ -1261,42 +1443,244 @@ public actor ImClient {
             where message.seq >= cursor && message.seq <= toSeq {
                 pageHighest = max(pageHighest, message.seq)
 
-                // A conversation never committed judges duplicates against the contiguous received
-                // mark, not against `delivered`: the live path can push `delivered` past a hole whose
-                // own repair failed, and judging against it would drop the hole as "already seen" and
-                // then step the mark over it (CONTRACT §5.2). Every returned seq above the mark is
-                // handed over — those above the hole a second time, which is at-least-once.
-                let alreadyDelivered = message.seq <= (delivered[conversationId] ?? 0)
-                let neverCommitted = (committed[conversationId] ?? 0) <= 0
-                let aboveMark = message.seq > (received[conversationId] ?? 0)
-                guard !alreadyDelivered || (neverCommitted && aboveMark) else { continue }
-
-                if !alreadyDelivered {
-                    delivered[conversationId] = message.seq
+                // The duplicate test is the contiguous received mark, never `delivered`, for every
+                // conversation — committed or not (CONTRACT §5.2(2), rule A). The live path can push
+                // `delivered` past a hole whose own repair failed; judging against it would drop the
+                // hole as "already seen" and then step the mark over it. Every returned seq above the
+                // mark is handed over — those above the hole a second time, which is at-least-once.
+                // With no record at all, nothing returned is a duplicate.
+                // 判重一律按「连续已收到」（mark），而不是 delivered。
+                let fresh: Bool
+                if let mark = receivedBase(conversationId) {
+                    fresh = message.seq > mark
+                } else {
+                    fresh = true
                 }
-                noteReceived(conversationId, seq: message.seq)
+                guard fresh else { continue }
+
+                markDelivered(conversationId, seq: message.seq)
                 emit(message)
             }
 
             guard result.hasMore else {
                 // The server answered the whole window: seqs in it that did not come back are hidden
                 // from this user, not missing, so the contiguous received mark may step over them.
-                // Every seq that did come back was handed over unless it was already under the mark.
                 markRangeReceived(conversationId, from: cursor, through: toSeq)
-                break
+                return .settled
             }
 
-            let next = (result.messages.map(\.seq).max() ?? result.maxSeq) + 1
-            guard next > cursor else { break }
-
-            // Only a page that returned something says how far it read. An all-hidden page falls back
-            // to `maxSeq`, the conversation's maximum rather than how far this page scanned, so it may
-            // not move the received mark; at worst the next reconnect repairs that stretch once more.
-            if pageHighest > 0 {
-                markRangeReceived(conversationId, from: cursor, through: pageHighest)
+            if result.messages.isEmpty {
+                // Every row of the page was hidden from this user, and there is more. The server sets
+                // `hasMore` only when the raw window held `limit` rows, ascending from `cursor` with
+                // unique seqs — so every seq in `[cursor, cursor + limit − 1]` that exists was in it
+                // and is hidden: nothing there is owed, and the next page starts right after it
+                // (CONTRACT §5.9). Jumping to `maxSeq + 1` instead, as this did until 2026-12-20,
+                // skipped the rest of the range for good whenever `maxAutoRepairSeq` was above 500.
+                // 整页隐藏且 hasMore：[cursor, cursor+limit−1] 里存在的都被隐藏，从 cursor+limit 续翻。
+                markRangeReceived(conversationId, from: cursor, through: cursor + limit - 1)
+                cursor += limit
+                continue
             }
-            cursor = next
+
+            guard pageHighest >= cursor else {
+                // No forward progress: `hasMore`, but nothing in the window — the page only repeated
+                // what came before. Same treatment as the page cap.
+                await decline(conversationId, from: cursor, to: toSeq)
+                return .settled
+            }
+
+            markRangeReceived(conversationId, from: cursor, through: pageHighest)
+            cursor = pageHighest + 1
         }
+
+        // `hasMore` on a page that already reached `toSeq`: the window has been read to its end.
+        return .settled
+    }
+
+    /// The three-way split of a failed `msg.sync` (CONTRACT §5.6 step 9, §5.10, §7.3–7.4).
+    ///
+    /// - a held code (``repairHeldCodes``) → `held`: not settled, not retried here. Checked first:
+    ///   `1201`, `2101` and `2102` are terminal for a business call, but the application comes back and
+    ///   the messages are still on the server.
+    /// - `isRetryable`, or no business code at all (the socket write threw, a reply that would not
+    ///   decode) → `retry`.
+    /// - anything else is terminal → exactly the oversized treatment: both cursors and the mark to
+    ///   `toSeq`, commit, `conversationNeedsReload` → `settled`. Otherwise one conversation the user
+    ///   was removed from would hold `conversationCursor` back for ever.
+    ///
+    /// held 码：不 settle、不在本连接重试；可重试或无业务码（传输失败）：重试；其余终局码：按超限处理并 settle。
+    private func classifyRepairFailure(
+        _ conversationId: String,
+        from fromSeq: Int64,
+        to toSeq: Int64,
+        error: any Error
+    ) async -> RepairOutcome {
+        lastRepairError[conversationId] = error
+        let range = "\(conversationId) [\(fromSeq), \(toSeq)]"
+
+        guard let failure = error as? ImError else {
+            await log.write("warn", "repair \(range) failed (\(error)); retrying on this connection")
+            return .retry
+        }
+
+        if Self.repairHeldCodes.contains(failure.code.rawValue) {
+            await log.write("warn", "repair \(range) refused with \(failure.code); left for the next conn.sync run")
+            return .held
+        }
+
+        if failure.isRetryable {
+            await log.write("warn", "repair \(range) failed with \(failure.code); retrying on this connection")
+            return .retry
+        }
+
+        await log.write("warn", "repair \(range) refused with terminal \(failure.code); skipped as oversized")
+        await decline(conversationId, from: fromSeq, to: toSeq)
+        return .settled
+    }
+
+    /// ``repairRange(_:from:to:)``, plus the same-connection retry when it failed retryably (CONTRACT
+    /// §5.10). Every repair goes through here — live gap, own-send acknowledgement, resume run — so
+    /// the three cannot differ in what happens after a failure. Called from the work lane.
+    private func repair(_ conversationId: String, from fromSeq: Int64, to toSeq: Int64) async -> RepairOutcome {
+        let epoch = await connection.sessionGeneration
+        let outcome = await repairRange(conversationId, from: fromSeq, to: toSeq)
+        if outcome == .retry {
+            await scheduleRepairRetry(conversationId, toSeq: toSeq, epoch: epoch)
+        }
+        return outcome
+    }
+
+    /// Whether `epoch` is still the open socket.
+    private func isOpen(epoch: UInt64) async -> Bool {
+        let generation = await connection.sessionGeneration
+        guard generation == epoch else { return false }
+        let state = await connection.currentState
+        return state == .open
+    }
+
+    /// Arms (or widens) the conversation's retry. One entry per conversation: a second failure while
+    /// one is pending only raises its `toSeq`, so two failed repairs cost one retry request, and the
+    /// schedule is not pushed back by the second failure.
+    private func scheduleRepairRetry(_ conversationId: String, toSeq: Int64, epoch: UInt64) async {
+        // A repair that failed because its socket went away belongs to that socket. The next run takes
+        // over; a retry armed now would fire on a connection that never saw the failure.
+        guard await isOpen(epoch: epoch) else { return }
+
+        if var existing = repairRetries[conversationId], existing.epoch == epoch {
+            existing.toSeq = max(existing.toSeq, toSeq)
+            repairRetries[conversationId] = existing
+            return
+        }
+        repairRetries[conversationId]?.handle?.cancel()
+
+        nextRepairRetryId &+= 1
+        var entry = RepairRetry(
+            id: nextRepairRetryId,
+            attempt: 1,
+            toSeq: toSeq,
+            epoch: epoch,
+            handle: nil,
+            lastError: lastRepairError[conversationId],
+            reportedCeiling: false
+        )
+        armRepairRetry(conversationId, &entry)
+        repairRetries[conversationId] = entry
+    }
+
+    private func armRepairRetry(_ conversationId: String, _ entry: inout RepairRetry) {
+        // No cap on attempts (§5.10): the retry ends when it settles or the socket goes. But once the
+        // backoff reaches its 30 s ceiling the application hears about it — once per entry, not every
+        // 30 s — because "this conversation cannot be repaired" is otherwise invisible to it.
+        // 不设次数上限；退避到达 30 秒上限时报一次（每轮重试一次）。
+        if !entry.reportedCeiling,
+           ImRepairRetry.baseMilliseconds(forAttempt: entry.attempt) >= ImRepairRetry.maximumMilliseconds {
+            entry.reportedCeiling = true
+            let cause: ImError
+            if let known = entry.lastError as? ImError {
+                cause = known
+            } else {
+                cause = ImError(
+                    code: .internalError,
+                    message: entry.lastError.map { "\($0)" } ?? "gap repair failed",
+                    target: "msg.sync"
+                )
+            }
+            sessionHub.yield(.gapRepairStillFailing(
+                conversationId: conversationId,
+                toSeq: entry.toSeq,
+                attempts: entry.attempt,
+                lastError: cause
+            ))
+        }
+
+        let timers = options.repairTimers
+        let delay = ImRepairRetry.delay(forAttempt: entry.attempt, unit: timers.unitRandom())
+        let retryId = entry.id
+        entry.handle = timers.schedule(after: delay) { [workContinuation] in
+            workContinuation.yield(.retryRepair(conversationId: conversationId, retryId: retryId))
+        }
+    }
+
+    /// The retry itself, on the work lane (so never concurrently with another repair). The range is
+    /// taken **now**: `[mark + 1, max(deliveredSeq, toSeq)]` — a live message that moved
+    /// `deliveredSeq` meanwhile widens it, and the `toSeq` term reaches a hole a resume run failed on,
+    /// which lies entirely above the just-reset `deliveredSeq`.
+    private func runRepairRetry(_ conversationId: String, retryId: UInt64) async {
+        guard var entry = repairRetries[conversationId], entry.id == retryId else { return }
+        entry.handle = nil
+        repairRetries[conversationId] = entry
+
+        guard await isLiveRetry(conversationId, retryId: retryId, epoch: entry.epoch) else { return }
+
+        guard let mark = receivedBase(conversationId) else {
+            repairRetries[conversationId] = nil
+            return
+        }
+
+        let fromSeq = mark + 1
+        let toSeq = max(delivered[conversationId] ?? 0, entry.toSeq)
+
+        // Called directly, not through `repair`, so a failure here is not registered twice.
+        let outcome: RepairOutcome
+        if toSeq < fromSeq {
+            // Empty: something else (a live repair, a wider window) closed the hole meanwhile.
+            outcome = .settled
+        } else {
+            outcome = await repairRange(conversationId, from: fromSeq, to: toSeq)
+        }
+
+        // Dropped while the request was out (socket closed, logout): the next run owns it now.
+        guard await isLiveRetry(conversationId, retryId: retryId, epoch: entry.epoch) else { return }
+
+        if outcome == .retry, var current = repairRetries[conversationId] {
+            current.lastError = lastRepairError[conversationId]
+            current.attempt += 1
+            armRepairRetry(conversationId, &current)
+            repairRetries[conversationId] = current
+            return
+        }
+
+        // Settled, or held for re-authentication / re-enabling: either way not retried on this socket.
+        repairRetries[conversationId] = nil
+        lastRepairError[conversationId] = nil
+    }
+
+    /// The entry is still the conversation's, and its socket is still the open one.
+    private func isLiveRetry(_ conversationId: String, retryId: UInt64, epoch: UInt64) async -> Bool {
+        guard repairRetries[conversationId]?.id == retryId else { return false }
+        let open = await isOpen(epoch: epoch)
+        // Re-read after the hop: a drop may have run while this was suspended.
+        return open && repairRetries[conversationId]?.id == retryId
+    }
+
+    /// Cancels every pending retry and its timer. On leaving `open`, on ``disconnect()`` and on
+    /// ``logout()``.
+    private func dropRepairRetries() {
+        for entry in repairRetries.values {
+            entry.handle?.cancel()
+        }
+        repairRetries.removeAll()
+        lastRepairError.removeAll()
     }
 
     /// Gives up on a span, and says so.
@@ -1319,8 +1703,11 @@ public actor ImClient {
         if cursorsUsable, toSeq > (committed[conversationId] ?? 0) {
             committed[conversationId] = toSeq
             saveIsPending = true
-            await flushCursors()
         }
+
+        // A commit held above the hole that has just been stepped over lands now (§5.2(4)).
+        applyPendingCommit(conversationId)
+        await flushCursors()
 
         sessionHub.yield(.conversationNeedsReload(
             conversationId: conversationId,
@@ -1341,10 +1728,16 @@ public actor ImClient {
     /// newest timestamp from it and stops has pushed `conversationCursor` past every conversation
     /// on pages 2…N — and `ListUserConversationsAsync` filters on `UpdatedAt > updatedAfter`, so the
     /// server will never return them again. Re-reading a page is free; skipping one is permanent.
+    ///
+    /// And a run moves `conversationCursor` only when **every repair it started settled** (rule C,
+    /// §5.6 steps 8–9): one conversation whose repair failed keeps it where it was, so the next run
+    /// lists that conversation again even if it has gone quiet. A same-connection retry that later
+    /// succeeds does not move it either — the run is over, and the next one re-reads for free.
     private func resume() async {
-        // §5.2(2), and the reason redelivery reaches the application at all: without this reset,
-        // repaired messages are dropped as duplicates by the very cursor that was too far ahead.
-        resetDeliveredToCommitted()
+        // §5.2(2), rule A: `deliveredSeq := max(committedSeq, mark)` for every conversation — the
+        // reason redelivery reaches the application at all, and not back to `committedSeq`, or what
+        // was handed over is handed over again.
+        resetDeliveredToBaseline()
 
         // Whatever a commit left pending goes out before we report `convSeqs`.
         await flushCursors()
@@ -1352,6 +1745,7 @@ public actor ImClient {
         var cursor: String? = nil
         var newestUpdatedAt = conversationCursor
         var completedRun = false
+        var everyRepairSettled = true
         var page = 0
 
         while page < options.maxResumePages {
@@ -1387,10 +1781,7 @@ public actor ImClient {
                 // conversation shown but never committed is known: adopting it here would take the
                 // newest `maxSeq` and silently drop everything that landed while the socket was down.
                 if cursorsUsable, !knows(view.conversationId) {
-                    committed[view.conversationId] = view.maxSeq
-                    delivered[view.conversationId] = view.maxSeq
-                    received[view.conversationId] = max(view.maxSeq, received[view.conversationId] ?? 0)
-                    saveIsPending = true
+                    adopt(view.conversationId, at: view.maxSeq)
                     adoptedSomething = true
                 }
             }
@@ -1412,24 +1803,27 @@ public actor ImClient {
                 // calls ``resync()``.
                 guard cursorsUsable || committed[conversationId] != nil else { continue }
 
-                // The server's own gap list is authoritative when it has an entry — but it only
-                // emits one when the client reported a non-zero seq (`ConnController.Sync` guards
-                // on `known > 0`), so a conversation we hold at 0 produces no entry at all. Taking
-                // the later of the two means a client is never at the mercy of that guard.
-                //
-                // A conversation never committed (no entry, or 0) resumes from what this process
-                // received contiguously instead (§5.2, §5.6 step 3): the range is ours to compute,
-                // and for it the self-computed start wins over any `gapsFrom` entry.
-                let committedPosition = committed[conversationId] ?? 0
+                // A known conversation's range is ours to compute, from the baseline (§5.6 steps 3–4,
+                // rule A): `ConnController.Sync` diffs against `convSeqs` — `committedSeq` — and only
+                // for a position above zero, so its `gapsFrom` is absent for a never-committed
+                // conversation and too low for one this process has received past its commit (a
+                // replay of what was already handed over). For the same conversation the
+                // self-computed start wins, even when its range is empty.
+                // 已知会话一律自算起点 baseline+1；空区间也算数，免得服务端那个更低的 gapsFrom 顶上来。
                 let fromSeq: Int64
-                if committedPosition <= 0 {
+                if knows(conversationId) {
                     fromSeq = baselineSeq(conversationId) + 1
+                } else if let reported = result.gapsFrom[conversationId] {
+                    fromSeq = reported
                 } else {
-                    fromSeq = max(committedPosition + 1, result.gapsFrom[conversationId] ?? 0)
+                    continue
                 }
                 guard toSeq >= fromSeq else { continue }
 
-                await repair(conversationId, from: fromSeq, to: toSeq)
+                let outcome = await repair(conversationId, from: fromSeq, to: toSeq)
+                if outcome != .settled {
+                    everyRepairSettled = false
+                }
             }
 
             if !result.hasMore {
@@ -1446,22 +1840,27 @@ public actor ImClient {
             cursor = next
         }
 
-        // Only a run that reached `hasMore == false` may move the conversation cursor.
-        guard cursorsUsable, completedRun, newestUpdatedAt > conversationCursor else { return }
+        // Only a run that reached `hasMore == false`, and in which every repair settled, may move the
+        // conversation cursor (§5.6 steps 8–9).
+        guard cursorsUsable, completedRun, everyRepairSettled, newestUpdatedAt > conversationCursor else { return }
 
         conversationCursor = newestUpdatedAt
         saveIsPending = true
         await flushCursors()
     }
 
-    /// §5.2(2). A conversation never committed (no entry, or 0) resets to what this process received
-    /// contiguously instead: it has no committed position to go back to, and going back to zero
-    /// would let the first live message after the reconnect skip gap detection altogether.
-    /// Conversations that have committed keep the at-least-once redelivery past `committedSeq`.
-    private func resetDeliveredToCommitted() {
-        delivered = committed
-        for (conversationId, seq) in received where seq > 0 && (committed[conversationId] ?? 0) <= 0 {
-            delivered[conversationId] = seq
+    /// §5.2(2), rule A: `deliveredSeq := max(committedSeq, mark)` for **every** conversation.
+    ///
+    /// The baseline is the mark and not `committedSeq` for a committed conversation too: going back
+    /// to the commit would hand over again, on every reconnect, everything shown but not yet
+    /// committed. Going back to the mark (never past a hole) costs nothing in safety: what lies below
+    /// it was handed over, and only `commit` decides what a cold start replays.
+    ///
+    /// 所有会话的重连基线都是 max(committedSeq, mark)：同一进程内交给过应用的不因重连再交一次。
+    private func resetDeliveredToBaseline() {
+        delivered.removeAll()
+        for conversationId in Set(committed.keys).union(received.keys) {
+            delivered[conversationId] = baselineSeq(conversationId)
         }
     }
 
@@ -1470,14 +1869,14 @@ public actor ImClient {
     /// Not first sight (§5.5): the loaded snapshot has an entry for it, or this process has received
     /// something in it.
     private func knows(_ conversationId: String) -> Bool {
-        committed[conversationId] != nil || (received[conversationId] ?? 0) > 0
+        committed[conversationId] != nil || received[conversationId] != nil
     }
 
-    /// Where a reconnect resumes this conversation from: `committedSeq` once the application has
-    /// committed anything, otherwise what this process received contiguously.
+    /// Where a reconnect resumes this conversation from, for **every** conversation:
+    /// `max(committedSeq, mark)` (rule A). A cold start has no mark beyond the snapshot entry, so
+    /// there it is `committedSeq` and everything uncommitted is replayed.
     private func baselineSeq(_ conversationId: String) -> Int64 {
-        let committedPosition = committed[conversationId] ?? 0
-        return committedPosition > 0 ? committedPosition : (received[conversationId] ?? 0)
+        max(committed[conversationId] ?? 0, receivedBase(conversationId) ?? 0)
     }
 
     /// Where the contiguous mark currently stands: its own value, else the committed entry (an entry
@@ -1488,18 +1887,42 @@ public actor ImClient {
         return committed[conversationId]
     }
 
+    /// First sight: take a position rather than replaying a history the UI has never shown. Both
+    /// cursors and the mark move there; the caller flushes — the write is never debounced (§5.5).
+    private func adopt(_ conversationId: String, at position: Int64) {
+        let seq = max(position, 0)
+        committed[conversationId] = seq
+        delivered[conversationId] = seq
+        // Everything up to the adopted position counts as received: it is the contiguous base.
+        received[conversationId] = max(seq, received[conversationId] ?? 0)
+        applyPendingCommit(conversationId)
+        saveIsPending = true
+    }
+
+    /// Records that the application has been handed this seq. Memory only; never persisted.
+    private func markDelivered(_ conversationId: String, seq: Int64) {
+        guard seq > 0 else { return }
+        if seq > (delivered[conversationId] ?? 0) {
+            delivered[conversationId] = seq
+        }
+        noteReceived(conversationId, seq: seq)
+    }
+
     /// Moves the mark for one seq handed to the application. Contiguous only: a seq past a hole does
     /// not move it — taking the maximum would step over the hole, and the next reconnect would resume
     /// from beyond a message nobody received.
     private func noteReceived(_ conversationId: String, seq: Int64) {
         guard seq > 0 else { return }
         guard let base = receivedBase(conversationId) else {
-            // First seq for a conversation this process holds no position in: the mark starts here.
+            // First seq for a conversation this process holds no position in (only reachable while
+            // the store is unusable, so there was no live first-sight adoption): the mark starts here.
             received[conversationId] = seq
+            applyPendingCommit(conversationId)
             return
         }
         if seq == base + 1 {
             received[conversationId] = seq
+            applyPendingCommit(conversationId)
         }
     }
 
@@ -1510,7 +1933,27 @@ public actor ImClient {
         guard throughSeq > 0, throughSeq >= fromSeq, let base = receivedBase(conversationId) else { return }
         if fromSeq <= base + 1, throughSeq > base {
             received[conversationId] = throughSeq
+            // Everything up to the new mark was handed over or is hidden from this user, so the
+            // delivered position is at least there — keeps `mark <= deliveredSeq`, and with it the
+            // commit the mark now allows within `committedSeq <= deliveredSeq` (invariants 1 and 4).
+            if throughSeq > (delivered[conversationId] ?? 0) {
+                delivered[conversationId] = throughSeq
+            }
+            applyPendingCommit(conversationId)
         }
+    }
+
+    /// The mark moved: a held commit it now covers lands, whole (§5.2(4)).
+    private func applyPendingCommit(_ conversationId: String) {
+        guard let pending = pendingCommits[conversationId],
+              let mark = receivedBase(conversationId),
+              pending <= mark
+        else { return }
+
+        pendingCommits[conversationId] = nil
+        guard pending > (committed[conversationId] ?? 0) else { return }
+        committed[conversationId] = pending
+        scheduleSave()
     }
 
     private func emit(_ message: ImMessage) {

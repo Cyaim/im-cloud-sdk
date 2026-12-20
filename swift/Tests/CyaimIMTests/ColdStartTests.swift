@@ -202,25 +202,32 @@ struct ColdStartTests {
         let gateway = MockGateway()
         let client = ImClient(options: makeOptions(connector: gateway, cursorStore: store.store))
 
+        // The first commit for a conversation with no record establishes its position (CONTRACT
+        // §5.2(4)). After that the position is the mark: a commit above it is held until the
+        // conversation is repaired up to it — 41 here, which nothing in this case delivers. Until
+        // 2026-12-20 this asserted 41: a commit carried the cursor wherever it was told, hole or not.
         await client.commit("c1", seq: 40)
         await client.commit("c1", seq: 12) // lower: ignored, not an error
         await client.commit("c1", seq: 41)
 
-        #expect(await client.committedSeq(in: "c1") == 41)
+        #expect(await client.committedSeq(in: "c1") == 40)
+        #expect(await client.pendingCommitSeq(in: "c1") == 41, "held above the mark, not dropped")
 
         try await client.connect()
         let channel = try #require(gateway.lastChannel)
         _ = await waitUntil("the resume request") { !channel.requests(for: "conn.sync").isEmpty }
 
         let resume = try #require(channel.requests(for: "conn.sync").first)
-        #expect(resume["convSeqs"]?["c1"]?.intValue == 41)
+        #expect(resume["convSeqs"]?["c1"]?.intValue == 40)
 
         await client.disconnect()
-        #expect(store.current.convSeqs["c1"] == 41)
+        #expect(store.current.convSeqs["c1"] == 40)
     }
 
-    @Test("a message delivered but never committed is delivered again after a reconnect")
-    func deliveredResetsToCommittedOnReconnect() async throws {
+    /// CONTRACT §10 case 7. Until 2026-12-20 this case was `deliveredResetsToCommittedOnReconnect`
+    /// and asserted the opposite for the same process ([6, 7, 6, 7]); K1 and K3 pin the two halves.
+    @Test("deliveredResetsToBaselineOnReconnect: not again after a reconnect, again after a cold start")
+    func deliveredResetsToBaselineOnReconnect() async throws {
         let store = RecordingCursorStore(convSeqs: [Self.conversationId: 5])
 
         let gateway = MockGateway(responder: { request, channel in
@@ -250,19 +257,35 @@ struct ColdStartTests {
         try await client.connect()
         _ = await waitUntil("the first repair") { messages.count == 2 }
 
-        // The application never committed 6 or 7 — it was handed them and then the process would
-        // have crashed. Delivery is at-least-once precisely so that this is recoverable.
+        // The application never committed 6 or 7. Within this process they were handed over, so a
+        // reconnect does not hand them over again: the baseline is max(committedSeq, mark) = 7.
         let first = try #require(gateway.lastChannel)
         first.serverClose(code: 1006, reason: nil)
 
-        _ = await waitUntil("a second socket") { gateway.attempts >= 2 }
-        _ = await waitUntil("the redelivery") { messages.count == 4 }
+        _ = await waitUntil("a second socket") { gateway.openedChannels.count >= 2 }
+        let second = try #require(gateway.lastChannel)
+        _ = await waitUntil("its conn.sync") { !second.requests(for: "conn.sync").isEmpty }
         await settle()
 
-        #expect(messages.items.map(\.seq) == [6, 7, 6, 7])
+        #expect(second.requests(for: "msg.sync").isEmpty, "nothing owed: the baseline is the mark")
+        #expect(messages.items.map(\.seq) == [6, 7])
+        #expect(await client.highestSeq(in: Self.conversationId) == 7)
         #expect(await client.committedSeq(in: Self.conversationId) == 5)
 
         await client.disconnect()
+
+        // A cold start on the same store has no mark: the baseline is committedSeq, and what was never
+        // committed is delivered again. Delivery is at-least-once precisely so that a crash between
+        // handover and commit is recoverable.
+        #expect(store.current.convSeqs[Self.conversationId] == 5)
+        let relaunched = ImClient(options: makeOptions(connector: gateway, cursorStore: store.store))
+        let replayed = Collector(relaunched.messages())
+        try await relaunched.connect()
+        _ = await waitUntil("the redelivery") { replayed.count == 2 }
+        await settle()
+        #expect(replayed.items.map(\.seq) == [6, 7])
+
+        await relaunched.disconnect()
     }
 
     // MARK: - Adoption
@@ -535,10 +558,13 @@ struct ColdStartTests {
         let store = RecordingCursorStore(convSeqs: ["c1": 0])
 
         // `hasMore` is computed on the raw window, before per-user hidden messages are filtered
-        // out, so an empty page with `hasMore: true` is a legal answer and must not end the loop.
+        // out, so a page shorter than `limit` with `hasMore: true` is a legal answer and must not end
+        // the loop. (Until 2026-12-20 page 1 here was *empty* with `hasMore` over a span of 10 — which
+        // a real server cannot send: an empty page with `hasMore` read `limit` hidden rows, so here it
+        // would cover the whole span (CONTRACT §5.9, 'P7 allHiddenPageWithHasMoreContinues').)
         let syncPages = ScriptedResponder([
-            .data(pagedSyncPayload(conversationId: "c1", range: nil, maxSeq: 5, hasMore: true)),
-            .data(pagedSyncPayload(conversationId: "c1", range: 6 ... 10, maxSeq: 10, hasMore: false)),
+            .data(pagedSyncPayload(conversationId: "c1", range: 1 ... 3, maxSeq: 10, hasMore: true)),
+            .data(pagedSyncPayload(conversationId: "c1", range: 4 ... 10, maxSeq: 10, hasMore: false)),
         ])
 
         let gateway = MockGateway(responder: { request, channel in
@@ -558,11 +584,11 @@ struct ColdStartTests {
         let messages = Collector(client.messages())
 
         try await client.connect()
-        _ = await waitUntil("the second page's messages") { messages.count == 5 }
+        _ = await waitUntil("both pages' messages") { messages.count == 10 }
         await settle()
 
         #expect(syncPages.served == 2)
-        #expect(messages.items.map(\.seq) == [6, 7, 8, 9, 10])
+        #expect(messages.items.map(\.seq) == Array(Int64(1) ... 10))
 
         await client.disconnect()
     }

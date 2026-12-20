@@ -194,7 +194,9 @@ struct GapRepairTests {
             }
         })
 
-        let client = ImClient(options: makeOptions(connector: gateway))
+        // The failed repair arms a same-connection retry (CONTRACT §5.10) whose clock never moves
+        // here: this case is about the message that exposed the gap, not the retry.
+        let client = ImClient(options: makeOptions(connector: gateway, repairTimers: ManualRepairTimers()))
         let messages = Collector(client.messages())
 
         try await client.connect()
@@ -260,9 +262,9 @@ struct GapRepairTests {
         first.event(.message, data: messagePayload(conversationId: conversationId, seq: 5))
         _ = await waitUntil("the message before the drop") { messages.count == 1 }
 
-        // The application stored it, so it commits. Without this the reconnect would legitimately
-        // redeliver seq 5 as well — see `deliveredResetsToCommittedOnReconnect` in ColdStartTests,
-        // which is the same machinery seen from the other side.
+        // The application stored it, so it commits. (Until 2026-12-20 a reconnect without this
+        // commit redelivered seq 5; now the baseline is the mark and only a cold start would — see
+        // `deliveredResetsToBaselineOnReconnect` in ColdStartTests.)
         await client.commit(conversationId, seq: 5)
 
         // The socket dies the way a gateway rolling update kills it.

@@ -125,6 +125,11 @@ public struct ImClientOptions: Sendable {
     /// Transport factory. The default opens a `URLSessionWebSocketTask`; tests substitute their own.
     public var connector: any ImWebSocketConnector
 
+    /// The clock the same-connection gap-repair retry runs on (CONTRACT §5.10). **Internal**: an
+    /// integrator able to replace it could switch the retry off, and the other four SDKs have no such
+    /// option. Tests substitute a manual clock through `@testable import`.
+    var repairTimers: any ImRepairTimers = ImTaskRepairTimers()
+
     public init(
         endpoint: URL,
         appId: String,

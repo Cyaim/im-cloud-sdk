@@ -145,6 +145,14 @@ again after a cold start, and a gap repair can hand a message over twice. **Be i
 app that never commits replays from the adoption point on every cold start, and past 500 messages
 (`maxAutoRepairSeq`) that becomes a whole-conversation reload (`.conversationNeedsReload`) instead.
 
+A commit never carries the stored cursor over a hole: one above what this process received without a
+gap is held, and lands by itself once the gap has been repaired. A repair that fails is retried on
+the same connection (1 s, doubling to 30 s, ±20 %); if it is still failing when the wait reaches
+30 s you get `.gapRepairStillFailing` once, and a store whose `save` fails is retried on a timer and
+reported as `.cursorStoreSaveFailed` each time. For a conversation the SDK has no record of — say,
+cursors you re-derive from your own database before `connect()` — `commit` sets the position, and
+nothing is written to the store until it has been loaded.
+
 ### The store is a required argument
 
 ```swift
