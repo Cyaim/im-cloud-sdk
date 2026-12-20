@@ -402,8 +402,39 @@ namespace Cyaim.Im.Tests
                 // The retry's request is in flight; the socket dies (pending requests fail with 1004 — retryable).
                 harness.Reconnect();
                 harness.AnswerResume();
+
+                // No timer was armed for the socket that is gone: nothing comes due within a retry's
+                // longest first wait (a stale retry would fire there and leave the wheel).
+                var timers = harness.Dispatcher.PendingTimers;
+                harness.Advance(TimeSpan.FromSeconds(1.5));
+                Assert.That(harness.Dispatcher.PendingTimers, Is.EqualTo(timers), "no retry timer armed after the socket died");
+
                 Rig.Quiet(harness, TimeSpan.FromSeconds(120));
                 Assert.That(harness.Socket.CountOf("msg.sync"), Is.Zero, "not re-armed for a socket that is gone");
+            }
+        }
+
+        /// <summary>
+        /// A repair (not a retry) whose request dies with its socket fails retryably (1004) — after the
+        /// socket has gone. It is not armed at all: the failure belongs to the dead connection (§5.10).
+        /// </summary>
+        [Test]
+        public void Probe_D_a_repair_whose_request_dies_with_the_socket_arms_no_retry()
+        {
+            var store = new RecordingCursorStore().Seed("c1", 3);
+            using (var harness = new ImTestHarness(null, store))
+            {
+                harness.Connect();
+                harness.PushMessage("c1", 8);
+                Rig.AssertRepair(harness, 4, 7);
+
+                harness.Reconnect();
+                harness.AnswerResume();
+                var timers = harness.Dispatcher.PendingTimers;
+                harness.Advance(TimeSpan.FromSeconds(1.5));
+                Assert.That(harness.Dispatcher.PendingTimers, Is.EqualTo(timers), "no retry timer armed for the socket that died");
+                Rig.Quiet(harness, TimeSpan.FromSeconds(60));
+                Assert.That(harness.Socket.CountOf("msg.sync"), Is.Zero);
             }
         }
 
