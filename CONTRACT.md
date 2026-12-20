@@ -561,7 +561,12 @@ Invariants, all five languages:
    (`committedSeq` and `deliveredSeq` to `seq`; the conversation is then known, and the next run
    repairs from `seq + 1`). Holding it instead lets the resume run treat the conversation as first
    sight, adopt `maxSeq` over it and drop everything between. A snapshot loaded after such a commit
-   does not lower it.
+   does not lower it. **Nothing is written to the store before its snapshot has been read**: a
+   commit made earlier stays pending in memory, is merged with the loaded snapshot (`max` per
+   conversation), and the merged state is written as soon as the load has finished. Writing it
+   earlier puts a snapshot holding only that one conversation over the stored one; the load then
+   reads it back, every other conversation is first sight, and is adopted past what it was owed.
+   ("Load started" is not "load finished" — a flag set at the start of the load does not guard this.)
 
 Delivery is therefore **at-least-once**: a cold start redelivers everything above `committedSeq`,
 and a repair can hand a seq above a hole over a second time. The application must be idempotent on
@@ -677,7 +682,11 @@ waited for a reconnect. All five repair first.)
 adoption above all, which may be the only write for a long time — the snapshot stays pending, the
 failure is surfaced (§5.8's rule), and the SDK schedules the write again on its own: after the
 debounce interval (1 s when the debounce is off), doubling per consecutive failure to 30 s, until a
-write succeeds. "The next flush will retry" is not enough: a process killed before any unrelated
+write succeeds **or the client is disconnected or logged out**. The write that `disconnect` /
+`logout` makes is still attempted once and its failure still surfaced, but a closed instance
+retries nothing: its late write would overwrite what a newer client on the same store has written
+since (a re-login, a rebuilt client), or put cursors back into a store the application cleared on
+logout. Connecting the same instance again re-enables retries. "The next flush will retry" is not enough: a process killed before any unrelated
 write cold-starts with no entry, adopts a newer `maxSeq`, and loses what landed in between.
 
 ### 5.6 The `conn.sync` run
@@ -1510,6 +1519,12 @@ Probes every SDK carries as well (2026-12-20 review of the reference implementat
   whose first page is empty with `hasMore` → the next page starts at 511, and the mark reaches 700.
 - **P8** `failedAdoptionWriteIsRetried` — the first write carrying a live first-sight adoption
   fails, nothing else writes → the entry still reaches the store, and the failure was surfaced.
+- **P9** `commitBeforeLoadDoesNotClobberStore` — a store holding `{c2: 10}` (its `load` returns the
+  last save), `commit(c1, 50)` before `connect()` → nothing is written before the load finishes,
+  no write ever lacks `c2`, and `conn.sync` reports `{c1: 50, c2: 10}` (§5.2(4)).
+- **P10** `disposedClientStopsWriteRetries` — client A commits inside the debounce, the store fails
+  the write `disconnect()` makes; client B on the same store adopts a new conversation → A's
+  failure is surfaced once, A writes nothing afterwards, and B's entry survives (§5.5).
 
 **Push (§6)**
 
@@ -1558,8 +1573,9 @@ endpoint is written, by the person who knows, not months later by whoever picks 
   `1100`–`1102`, `1201`, `2101`, `2102` neither settle nor are retried, defined once in §7.3),
   §5.7, §5.9 (an all-hidden page with `hasMore` continues from `cursor + limit`), §5.10
   (same-connection retry, uncapped, one error at the 30 s ceiling), §7.3, §7.4 (`1004`, `1201`,
-  `2101`, `2102`), §10 case 7, K1–K11 and P1–P8. A commit for a conversation with no record
-  establishes its position (§5.2(4)). Five rules, all five SDKs:
+  `2101`, `2102`), §10 case 7, K1–K11 and P1–P10. A commit for a conversation with no record
+  establishes its position (§5.2(4)); nothing is written before the store has been read; a closed
+  client retries no write (§5.5). Five rules, all five SDKs:
   **A** `deliveredSeq := max(committedSeq, mark)` on every reconnect and the repair range computed
   from it, duplicates judged against the mark — for every conversation, not only uncommitted ones;
   **B** live first sight adopts at `seq − 1`, flushed before handover; **C** a run moves
