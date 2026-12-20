@@ -47,7 +47,12 @@ namespace Cyaim.Im.Tests
 
                 // First reconnect: 6..8 were stored server-side while the socket was down.
                 harness.Reconnect();
-                Assert.That(harness.LastResume["convSeqs"].Has("c1"), Is.False, "never committed, never reported");
+                // Live first sight of seq 1 is an adoption at 0 (§5.5): an entry in the store, never
+                // anything above it. Unity leaves a position of 0 out of convSeqs (the server computes
+                // no gap for 0 either way), so the wire is unchanged; the store is not.
+                Assert.That(harness.LastResume["convSeqs"].Has("c1"), Is.False, "never committed, nothing above 0 reported");
+                Assert.That(store.Stored.ConvSeqs.ContainsKey("c1"), Is.True, "the adoption entry is on disk");
+                Assert.That(store.StoredSeq("c1"), Is.Zero);
                 Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(5), "reset to what this process received, not to zero");
 
                 harness.AnswerResume(Resume("c1", 8));
@@ -55,9 +60,9 @@ namespace Cyaim.Im.Tests
                 harness.Socket.Reply("msg.sync", ImFrames.SyncPage("c1", false, 8, 6, 7, 8));
                 harness.Pump();
 
-                // Not adopted: the game still owns every commit for this conversation.
+                // Not adopted past the live first sight: the game still owns every commit above 0.
                 Assert.That(harness.Client.CommittedSeqOf("c1"), Is.Zero);
-                Assert.That(store.Stored.ConvSeqs.ContainsKey("c1"), Is.False);
+                Assert.That(store.StoredSeq("c1"), Is.Zero);
 
                 // Second reconnect: 9..10 landed. Still no replay of 1..8, still no loss.
                 harness.Reconnect();
@@ -133,11 +138,13 @@ namespace Cyaim.Im.Tests
         }
 
         [Test]
-        public void Does_not_move_the_mark_past_a_page_that_returned_nothing_but_said_hasMore()
+        public void Moves_the_mark_over_a_page_that_returned_nothing_but_said_hasMore_by_exactly_what_the_page_read()
         {
-            // An all-hidden page says nothing about how far it read. Moving the mark past it would
-            // step over seqs nobody has read; leaving it costs one more repair on the next reconnect.
-            using (var harness = new ImTestHarness())
+            // An all-hidden page with hasMore read `limit` raw rows from its cursor (§5.9): every seq in
+            // [cursor, cursor + limit − 1] is hidden, so the mark crosses that span — and not one seq
+            // further. Until 2026-12-20 this case was Does_not_move_the_mark_past_a_page_that_returned_
+            // nothing_but_said_hasMore: the mark stayed put and the next run asked for 3 again.
+            using (var harness = new ImTestHarness(delegate(ImClientOptions o) { o.MaxAutoRepairSeq = 1000; }))
             {
                 Record(harness);
                 harness.Connect();
@@ -146,15 +153,19 @@ namespace Cyaim.Im.Tests
                 harness.PushMessage("c1", 2);
 
                 harness.Reconnect();
-                harness.AnswerResume(Resume("c1", 10));
-                AssertRepair(harness, 3, 10);
-                harness.Socket.Reply("msg.sync", ImFrames.SyncPage("c1", true, 10));
+                harness.AnswerResume(Resume("c1", 600));
+                AssertRepair(harness, 3, 600);
+                Assert.That(harness.Socket.LastBody("msg.sync")["limit"].WireInt(), Is.EqualTo(500));
+                harness.Socket.Reply("msg.sync", ImFrames.SyncPage("c1", true, 600));
                 harness.Pump();
+                AssertRepair(harness, 503, 600);
 
+                // The socket dies with page 2 unanswered: the next run resumes from the mark, 502 —
+                // not 2, not 600.
                 harness.Reconnect();
-                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(2), "the mark stayed below what was never read");
-                harness.AnswerResume(Resume("c1", 10));
-                AssertRepair(harness, 3, 10);
+                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(502), "the mark crossed exactly the hidden span");
+                harness.AnswerResume(Resume("c1", 600));
+                AssertRepair(harness, 503, 600);
             }
         }
 
@@ -208,12 +219,16 @@ namespace Cyaim.Im.Tests
         [Test]
         public void With_no_received_mark_repairs_an_adopted_at_zero_conversation_against_a_floor_of_zero()
         {
-            // The snapshot holds {c1: 0}; this process first receives 5, so there is no received
-            // mark (only seq 1 could start one). The reconnect rewinds the delivered cursor to 0, and
-            // at 0 the live path does no gap detection, so 13 arriving while conn.sync is pending
-            // pushes it to 13. Judging the resume's repair of 1..12 by the delivered cursor would
-            // drop all of it, and the window's full answer would then move the mark to 12 — 1..4
-            // and 6..12 lost for good.
+            // The snapshot holds {c1: 0}; this process first receives 5, so the mark stays at its
+            // base of 0 (only seq 1 could move it). The conversation is known, so 5 reveals a gap of
+            // 1..4 (§5.7) — and that live repair fails, so 5 is handed over with the mark still 0. The
+            // reconnect rewinds the delivered cursor to 0; 13 arriving while conn.sync is pending
+            // reveals 1..12, whose live repair fails too, and is handed over with the delivered
+            // cursor at 13. Judging the resume's repair of 1..12 by the delivered cursor would drop
+            // all of it, and the window's full answer would then move the mark to 12 — 1..4 and
+            // 6..12 lost for good. (Until 2026-12-20 the live path did no gap check at a delivered
+            // cursor of 0, so the two live repairs did not happen; the resume repair and its
+            // judgement are unchanged.)
             var store = new RecordingCursorStore().Seed("c1", 0);
             using (var harness = new ImTestHarness(null, store))
             {
@@ -221,11 +236,16 @@ namespace Cyaim.Im.Tests
                 harness.Connect();
 
                 harness.PushMessage("c1", 5);
+                AssertRepair(harness, 1, 4);
+                FailRepair(harness);
 
                 harness.Reconnect();
+                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.Zero);
                 harness.PushMessage("c1", 13);
+                AssertRepair(harness, 1, 12);
+                FailRepair(harness);
                 Assert.That(delivered, Has.Count.EqualTo(2));
-                Assert.That(harness.Socket.CountOf("msg.sync"), Is.Zero, "at a delivered cursor of 0 there is no live gap check");
+                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(13));
 
                 harness.AnswerResume(Resume("c1", 12));
                 AssertRepair(harness, 1, 12);
@@ -251,11 +271,14 @@ namespace Cyaim.Im.Tests
         }
 
         [Test]
-        public void Keeps_the_committed_conversation_repair_judging_duplicates_by_the_delivered_cursor()
+        public void Judges_a_committed_conversation_repair_by_the_mark_too_so_the_hole_is_handed_over_on_this_run()
         {
-            // The same live-hole sequence on a conversation that HAS committed (3). Its duplicate test
-            // is unchanged: the resume repair of 4..12 hands over only what is above the delivered
-            // cursor (12), so 4..11 wait for the next reconnect — which rewinds to the committed seq.
+            // The same live-hole sequence on a conversation that HAS committed (3). Since 2026-12-20
+            // its duplicate test is the mark as well (§5.2(2), rule A): the resume repair of 4..12
+            // hands over 4..11 now and 12 a second time, and the next reconnect owes nothing. Until
+            // then this case (Keeps_the_committed_conversation_repair_judging_duplicates_by_the_
+            // delivered_cursor) pinned the opposite — only [12] on this run, 4..11 left for the next
+            // reconnect.
             var store = new RecordingCursorStore().Seed("c1", 3);
             using (var harness = new ImTestHarness(null, store))
             {
@@ -272,14 +295,17 @@ namespace Cyaim.Im.Tests
                 AssertRepair(harness, 4, 12);
                 harness.Socket.Reply("msg.sync", Window("c1", 4, 12));
                 harness.Pump();
-                Assert.That(delivered, Is.EqualTo(new long[] { 12 }), "committed semantics: judged by the delivered cursor");
+                Assert.That(delivered, Is.EqualTo(new long[] { 12, 4, 5, 6, 7, 8, 9, 10, 11, 12 }),
+                    "judged by the mark: the hole on this run, 12 a second time (at-least-once)");
 
+                // The mark is honestly at 12 now: a commit of 12 lands, and the next reconnect owes nothing.
+                harness.Commit("c1", 12);
+                Assert.That(harness.Client.CommittedSeqOf("c1"), Is.EqualTo(12));
                 harness.Reconnect();
-                harness.AnswerResume(Resume("c1", 12, 4));
-                AssertRepair(harness, 4, 12);
-                harness.Socket.Reply("msg.sync", Window("c1", 4, 12));
-                harness.Pump();
-                Assert.That(delivered, Is.EqualTo(new long[] { 12, 4, 5, 6, 7, 8, 9, 10, 11, 12 }));
+                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(12));
+                harness.AnswerResume(Resume("c1", 12));
+                Assert.That(harness.Socket.CountOf("msg.sync"), Is.Zero);
+                Assert.That(delivered, Has.Count.EqualTo(10));
             }
         }
 
@@ -328,9 +354,13 @@ namespace Cyaim.Im.Tests
                 Assert.That(delivered, Is.EqualTo(new long[] { 1, 500 }));
                 Assert.That(reloads, Is.EqualTo(new[] { "c1" }));
 
+                // The skip committed 499; 500 was handed over and is the mark. The baseline is
+                // max(499, 500), so the self-computed range starts at 501 and beats the server's
+                // gapsFrom of 500 (§5.6 step 4). Until 2026-12-20 this asserted fromSeq 500 — 500
+                // handed over a second time.
                 harness.Reconnect();
                 harness.AnswerResume(Resume("c1", 502, 500));
-                AssertRepair(harness, 500, 502);
+                AssertRepair(harness, 501, 502);
                 Assert.That(harness.Client.CommittedSeqOf("c1"), Is.EqualTo(499));
             }
         }
@@ -376,9 +406,11 @@ namespace Cyaim.Im.Tests
                 harness.Reconnect();
                 Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(10), "11 is still owed");
 
-                // Memory only: never written, never reported.
-                Assert.That(harness.LastResume["convSeqs"].Has("c1"), Is.False);
-                Assert.That(store.Stored.ConvSeqs.ContainsKey("c1"), Is.False);
+                // Memory only: never written, never reported. What is reported and stored is the live
+                // first-sight adoption at 6 (§5.5), not the mark (10). (Until 2026-12-20 c1 was in
+                // neither.)
+                Assert.That(harness.LastResume["convSeqs"]["c1"].WireLong(), Is.EqualTo(6));
+                Assert.That(store.StoredSeq("c1"), Is.EqualTo(6));
             }
         }
 
@@ -408,8 +440,13 @@ namespace Cyaim.Im.Tests
             }
         }
 
+        /// <summary>
+        /// §5.2(2), rule A: one baseline for every conversation. Until 2026-12-20 this case was
+        /// <c>A_committed_conversation_still_rewinds_to_its_committed_seq</c>: a committed conversation
+        /// rewound to its commit (3) and handed 4 and 5 over again on every reconnect.
+        /// </summary>
         [Test]
-        public void A_committed_conversation_still_rewinds_to_its_committed_seq()
+        public void Resets_a_committed_conversation_to_the_mark_as_well_not_back_to_its_committed_seq()
         {
             var store = new RecordingCursorStore().Seed("c1", 3);
             using (var harness = new ImTestHarness(null, store))
@@ -419,22 +456,28 @@ namespace Cyaim.Im.Tests
 
                 harness.PushMessage("c1", 4);
                 harness.PushMessage("c1", 5);
+                harness.PushMessage("c1", 7);
+                AssertRepair(harness, 6, 6);
+                FailRepair(harness);
 
                 harness.Reconnect();
-                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(3), "at-least-once redelivery past the commit is kept");
+                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(5), "max(committedSeq, mark) — and never past the hole at 6");
+                Assert.That(harness.Client.CommittedSeqOf("c1"), Is.EqualTo(3), "the reset commits nothing");
 
-                harness.AnswerResume(Resume("c1", 5));
-                AssertRepair(harness, 4, 5);
-                harness.Socket.Reply("msg.sync", ImFrames.SyncPage("c1", false, 5, 4, 5));
+                harness.AnswerResume(Resume("c1", 7));
+                AssertRepair(harness, 6, 7);
+                harness.Socket.Reply("msg.sync", ImFrames.SyncPage("c1", false, 7, 6, 7));
                 harness.Pump();
-                Assert.That(delivered, Is.EqualTo(new long[] { 4, 5, 4, 5 }));
+                Assert.That(delivered, Is.EqualTo(new long[] { 4, 5, 7, 6, 7 }));
             }
         }
 
         /// <summary>
-        /// A skip moves the mark too. In Unity a skip also commits (there is nothing for the game to
-        /// store), so the commit is what a reconnect resumes from; this pins that the declined range
-        /// is never asked for again and the seq right after the skip is contiguous.
+        /// A skip moves the mark too (and in Unity also commits — there is nothing for the game to
+        /// store). This pins that the declined range is never asked for again, the seq right after
+        /// the skip is contiguous, and — rule A — a reconnect resumes from the mark above the skip,
+        /// not from the skip's commit. (Until 2026-12-20 the reconnect rewound to the commit, 100,
+        /// and asked for 101..102 again.)
         /// </summary>
         [Test]
         public void A_skip_is_the_new_contiguous_base()
@@ -451,9 +494,10 @@ namespace Cyaim.Im.Tests
                 Assert.That(delivered, Is.EqualTo(new long[] { 1, 101, 102 }));
 
                 harness.Reconnect();
-                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(100));
-                harness.AnswerResume(Resume("c1", 102));
-                AssertRepair(harness, 101, 102);
+                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(102));
+                Assert.That(harness.Client.CommittedSeqOf("c1"), Is.EqualTo(100));
+                harness.AnswerResume(Resume("c1", 104));
+                AssertRepair(harness, 103, 104);
             }
         }
 

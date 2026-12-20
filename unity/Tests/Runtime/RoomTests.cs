@@ -617,9 +617,11 @@ namespace Cyaim.Im.Tests
         [Test]
         public void A_room_message_is_delivered_without_a_repair_and_moves_no_cursor()
         {
-            var savesBefore = Store.Saves;
-
             _harness.PushMessage("c1", 5);
+
+            // Counted after c1's first message: its live first-sight adoption at 4 is written at once
+            // (sdk/CONTRACT.md §5.5). (Until 2026-12-20 this was counted before it.)
+            var savesBefore = Store.Saves;
             PushRoomMessage("lobby", "gg");
             PushRoomMessage("lobby", "gg again");
             _harness.PushMessage("c1", 6);

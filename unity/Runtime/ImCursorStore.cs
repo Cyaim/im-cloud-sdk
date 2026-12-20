@@ -538,6 +538,13 @@ namespace Cyaim.Im
         {
             Scope = scope;
         }
+
+        /// <summary>A failed write rather than a failed read: see <see cref="ImClient.CursorStoreSaveFailed"/>.</summary>
+        internal ImCursorStoreException(ImCursorScope scope, string message, Exception inner)
+            : base(message, inner)
+        {
+            Scope = scope;
+        }
     }
 
     /// <summary>Numbers the SDK reports about itself. Quote <see cref="ContractVersion"/> in a ticket.</summary>

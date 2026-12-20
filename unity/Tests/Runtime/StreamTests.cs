@@ -577,8 +577,11 @@ namespace Cyaim.Im.Tests
         [Test]
         public void Stream_frames_move_no_cursor_ask_for_no_repair_and_are_not_messages()
         {
-            var savesBefore = ((RecordingCursorStore)_harness.CursorStore).Saves;
             _harness.PushMessage(Conversation, 5);
+
+            // Counted after the stored message: its live first-sight adoption at 4 is written at once
+            // (sdk/CONTRACT.md §5.5). (Until 2026-12-20 this was counted before it, and committed was 0.)
+            var savesBefore = ((RecordingCursorStore)_harness.CursorStore).Saves;
 
             Push(BeginFrame());
             Push(DeltaFrame(1, "Hel"));
@@ -589,7 +592,7 @@ namespace Cyaim.Im.Tests
             Assert.That(Seqs(), Is.EqualTo(new long[] { 5 }), "no frame is delivered as a message");
             Assert.That(_harness.Socket.CountOf("msg.sync"), Is.Zero, "neither the missing piece 2 nor seq 9 asks for a repair");
             Assert.That(_harness.Client.DeliveredSeqOf(Conversation), Is.EqualTo(5));
-            Assert.That(_harness.Client.CommittedSeqOf(Conversation), Is.Zero);
+            Assert.That(_harness.Client.CommittedSeqOf(Conversation), Is.EqualTo(4), "the adoption, and nothing the frames did");
             Assert.That(((RecordingCursorStore)_harness.CursorStore).Saves, Is.EqualTo(savesBefore));
         }
 

@@ -1158,7 +1158,10 @@ namespace Cyaim.Im.Tests
             Assert.That(_harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(4),
                 "an escape hatch that quietly mutated sequence state would be unpredictable exactly " +
                 "where it gets used");
-            Assert.That(_harness.Client.CommittedSeqOf("c1"), Is.Zero);
+
+            // 3 is the live first-sight adoption of 4 (sdk/CONTRACT.md §5.5); the invoke moved
+            // nothing past it. (Until 2026-12-20 this read 0.)
+            Assert.That(_harness.Client.CommittedSeqOf("c1"), Is.EqualTo(3));
         }
 
         [Test]

@@ -122,6 +122,23 @@ namespace Cyaim.Im
         private bool _snapshotDirty;
         private IDisposable _flushTimer;
 
+        /// <summary>Consecutive failed store writes, for the write retry's backoff (§5.5).</summary>
+        private int _failedWrites;
+
+        /// <summary>
+        /// Set by <see cref="Disconnect"/>, <see cref="LogoutAsync"/> and <see cref="Dispose"/>: a
+        /// closed instance retries no failed write (§5.5), because its late write would overwrite what
+        /// a newer client on the same store has written since. Cleared by <see cref="ConnectAsync"/>.
+        /// Dispatcher thread only.
+        /// </summary>
+        private bool _writesClosed;
+
+        /// <summary>
+        /// Bumped on every <c>Open</c>. A same-connection repair retry belongs to the connection it was
+        /// scheduled on and never fires on the next one (§5.10). Dispatcher thread only.
+        /// </summary>
+        private int _connectionEpoch;
+
         /// <summary>
         /// Bumped by every resume run, so a run left over from a socket that has since died cannot
         /// advance a cursor on behalf of the socket that replaced it.
@@ -415,6 +432,32 @@ namespace Cyaim.Im
         /// </remarks>
         public event Action<ImCursorStoreException> CursorStoreFailed;
 
+        /// <summary>
+        /// A write to the cursor store failed. Raised on every failure.
+        /// </summary>
+        /// <remarks>
+        /// The snapshot stays pending and the SDK writes it again on its own — after
+        /// <see cref="ImClientOptions.CursorFlushInterval"/> (1 s when that is zero), doubling per
+        /// consecutive failure to 30 s — until a write succeeds, or until this client is disconnected,
+        /// logged out or disposed (<c>sdk/CONTRACT.md</c> §5.5). A store that has silently stopped
+        /// saving looks exactly like a working one until the next cold start, and a lost adoption entry
+        /// is a stretch of messages that cold start will skip.
+        /// 游标写失败：保持待写、自己按退避重写（断开 / 登出后不再重试），每次失败都报出来。
+        /// </remarks>
+        public event Action<ImCursorStoreException> CursorStoreSaveFailed;
+
+        /// <summary>
+        /// A gap repair has been failing on this connection long enough for its retry to reach the
+        /// 30 s ceiling (<c>sdk/CONTRACT.md</c> §5.10). Raised once per retry, not every 30 s.
+        /// </summary>
+        /// <remarks>
+        /// The SDK keeps retrying while the socket stays open, and the next <c>conn.sync</c> run takes
+        /// the conversation over after a reconnect; this is so that "this conversation cannot be
+        /// repaired" is not invisible.
+        /// 同连接补洞重试的退避到达 30 秒上限：报一次（每轮重试一次），之后照常重试。
+        /// </remarks>
+        public event Action<ImGapRepairFailure> GapRepairStillFailing;
+
         // ------------------------------------------------------------------ lifecycle
 
         /// <summary>
@@ -541,6 +584,9 @@ namespace Cyaim.Im
         /// <summary>Opens the connection and completes once it is usable.</summary>
         public Task ConnectAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
+            // Connecting the same instance again re-enables write retries (§5.5). Posted, so it
+            // lands after a Disconnect posted before it, never before.
+            _dispatcher.Post(delegate { _writesClosed = false; });
             return _connection.ConnectAsync(cancellationToken);
         }
 
@@ -555,7 +601,16 @@ namespace Cyaim.Im
         /// </remarks>
         public void Disconnect()
         {
-            _dispatcher.Post(delegate { FlushCursorsNow(); });
+            _dispatcher.Post(delegate
+            {
+                DropRepairRetries();
+
+                // The write this makes is attempted, and a failure of it raised, but a closed
+                // instance retries nothing (§5.5): its late write would put an older snapshot over
+                // whatever a newer client on the same store — a re-login — has written since.
+                _writesClosed = true;
+                FlushCursorsNow();
+            });
             _connection.Close();
         }
 
@@ -595,7 +650,20 @@ namespace Cyaim.Im
 
             // Before the connection goes: Close() posts through the dispatcher, and a flush queued
             // behind it would run against a client nobody is holding any more.
-            FlushCursorsNow();
+            DropRepairRetries();
+            if (!_writesClosed)
+            {
+                _writesClosed = true;
+                FlushCursorsNow();
+            }
+            else if (_flushTimer != null)
+            {
+                // Already closed by Disconnect / LogoutAsync, whose write was the one attempt (§5.5).
+                // Writing the same pending snapshot again here would be the retry a closed instance
+                // must not make: it would put an older snapshot over a newer client's on the same store.
+                _flushTimer.Dispose();
+                _flushTimer = null;
+            }
 
             _connection.StateChanged -= HandleStateChanged;
             _connection.Kicked -= HandleKicked;
@@ -611,6 +679,8 @@ namespace Cyaim.Im
             ConversationStale = null;
 #pragma warning restore 618
             CursorStoreFailed = null;
+            CursorStoreSaveFailed = null;
+            GapRepairStillFailing = null;
         }
 
         // ------------------------------------------------------------------ cursors
@@ -629,6 +699,14 @@ namespace Cyaim.Im
         /// Monotonic: a lower seq is ignored rather than treated as an error, so re-deriving cursors
         /// from your own store on startup — the recovery path after
         /// <see cref="CursorStoreFailed"/> — is safe to do in any order.
+        /// </para>
+        /// <para>
+        /// Never past a hole (sdk/CONTRACT.md §5.2(4)): a commit above what this process has received
+        /// without a gap is remembered and lands, whole, once the gap is repaired; until then the
+        /// stored and reported value does not move. A commit for a conversation the SDK has no record
+        /// of at all — before the first connect, say — establishes its position the way an adoption
+        /// does, and the next run repairs from the seq after it.
+        /// 提交不越过洞：高于连续已收到的先记下，洞补上后整笔落下；没有任何记录的会话，提交直接确立位置。
         /// </para>
         /// <para>
         /// A game with no store of its own can call this straight from the message handler. That is
@@ -666,10 +744,11 @@ namespace Cyaim.Im
         /// </summary>
         /// <remarks>
         /// Not the same as <see cref="CommittedSeqOf"/>, and not what gets reported to the server.
-        /// After a reconnect this is reset back to the committed value, so anything delivered but
-        /// never committed is delivered again. A conversation never committed at all is reset to
-        /// what this process received without a hole instead, so a reconnect does not replay what
-        /// was already handed over (sdk/CONTRACT.md §5.2).
+        /// After a reconnect this is reset to <c>max(committed, what this process received without a
+        /// hole)</c> for every conversation, so within one process a reconnect does not replay what
+        /// was already handed over; a cold start has nothing received yet and replays everything
+        /// above the committed seq (sdk/CONTRACT.md §5.2).
+        /// 重连后回到 max(已提交, 本进程连续已收到)：同一进程内交出过的不因重连再交一次；冷启动从已提交处重放。
         /// </remarks>
         public long DeliveredSeqOf(string conversationId)
         {
@@ -1047,6 +1126,19 @@ namespace Cyaim.Im
             }
         }
 
+        /// <summary>
+        /// The game says it has durably stored everything up to <paramref name="seq"/> — never past
+        /// the received mark (sdk/CONTRACT.md §5.2(4), rule E).
+        /// </summary>
+        /// <remarks>
+        /// A commit above the mark is remembered and lands, whole, when the mark reaches it; until
+        /// then the stored and reported value does not move at all — not even partway up to the mark.
+        /// Without this: a repair fails, the messages above the hole are handed over and committed, the
+        /// process dies before the hole is repaired, and the next cold start reports a position above
+        /// the hole. Nothing can ask for it again. A commit does not move the delivered cursor, except
+        /// where it establishes the position of a conversation with no record at all.
+        /// 提交不越过洞：高于 mark 的提交先记下，mark 追上之后整笔落下；在那之前存储与上报的值一点都不动。
+        /// </remarks>
         private void CommitInternal(string conversationId, long seq)
         {
             var inbox = InboxFor(conversationId);
@@ -1058,19 +1150,112 @@ namespace Cyaim.Im
                 return;
             }
 
-            Interlocked.Exchange(ref inbox.Committed, seq);
+            long mark;
+            if (!inbox.TryGetMark(out mark))
+            {
+                // No record at all — no snapshot entry, nothing received by this process. There is no
+                // mark for the commit to be above and no hole the SDK knows of, so it establishes the
+                // position the way an adoption does (§5.2(4)). Holding it instead would let the resume
+                // run treat the conversation as first sight, adopt the server's maxSeq over it, and
+                // drop everything between for good.
+                // 没有任何记录的会话：commit 直接确立位置（像一次采纳），不挂起。
+                SetCommitted(conversationId, inbox, seq);
 
-            // Invariant 1 from §5.2: committed never exceeds delivered. An app re-deriving cursors
-            // legitimately runs ahead of what this process has delivered, and pulling delivered up
-            // to match is what stops the next live message looking like a gap back to zero.
+                // Invariant 1 from §5.2: committed never exceeds delivered.
+                if (seq > Interlocked.Read(ref inbox.Delivered))
+                {
+                    Interlocked.Exchange(ref inbox.Delivered, seq);
+                }
+
+                inbox.PendingCommit = 0;
+                return;
+            }
+
+            if (seq > mark)
+            {
+                if (seq > inbox.PendingCommit)
+                {
+                    inbox.PendingCommit = seq;
+                }
+
+                return;
+            }
+
+            SetCommitted(conversationId, inbox, seq);
+            if (seq >= inbox.PendingCommit)
+            {
+                inbox.PendingCommit = 0;
+            }
+        }
+
+        private void SetCommitted(string conversationId, Inbox inbox, long seq)
+        {
+            Interlocked.Exchange(ref inbox.Committed, seq);
+            inbox.NoteEntry();
+            _snapshot.ConvSeqs[conversationId] = seq;
+            MarkCursorsDirty();
+        }
+
+        /// <summary>The mark moved: a held commit it now covers lands, whole (§5.2(4)).</summary>
+        private void ApplyPendingCommit(string conversationId, Inbox inbox)
+        {
+            var pending = inbox.PendingCommit;
+            if (pending <= 0)
+            {
+                return;
+            }
+
+            long mark;
+            if (!inbox.TryGetMark(out mark) || pending > mark)
+            {
+                return;
+            }
+
+            inbox.PendingCommit = 0;
+            if (pending <= Interlocked.Read(ref inbox.Committed))
+            {
+                return;
+            }
+
+            SetCommitted(conversationId, inbox, pending);
+        }
+
+        /// <summary>A seq was handed to the game (or is this device's own send).</summary>
+        private void MarkDelivered(string conversationId, Inbox inbox, long seq)
+        {
+            // Only ever forward: a repair can hand over a seq below the delivered cursor (a hole the
+            // live path stepped past), and that must not pull the cursor back under messages already
+            // handed over.
             if (seq > Interlocked.Read(ref inbox.Delivered))
             {
                 Interlocked.Exchange(ref inbox.Delivered, seq);
             }
 
-            inbox.NoteEntry();
-            _snapshot.ConvSeqs[conversationId] = seq;
-            MarkCursorsDirty();
+            if (inbox.NoteReceived(seq))
+            {
+                ApplyPendingCommit(conversationId, inbox);
+            }
+        }
+
+        /// <summary>
+        /// A <c>msg.sync</c> answer covered <c>[fromSeq, throughSeq]</c> completely. When the mark
+        /// steps over it, the delivered cursor is at least there too — keeping
+        /// <c>mark &lt;= delivered</c>, and with it the commit the mark now allows within
+        /// <c>committed &lt;= delivered</c> (invariants 1 and 4).
+        /// </summary>
+        private void MarkRangeReceived(string conversationId, Inbox inbox, long fromSeq, long throughSeq)
+        {
+            if (!inbox.MarkRangeReceived(fromSeq, throughSeq))
+            {
+                return;
+            }
+
+            if (throughSeq > Interlocked.Read(ref inbox.Delivered))
+            {
+                Interlocked.Exchange(ref inbox.Delivered, throughSeq);
+            }
+
+            ApplyPendingCommit(conversationId, inbox);
         }
 
         /// <summary>
@@ -1090,17 +1275,19 @@ namespace Cyaim.Im
                 return;
             }
 
+            var seq = Math.Max(0, maxSeq);
             var inbox = InboxFor(conversationId);
-            Interlocked.Exchange(ref inbox.Delivered, maxSeq);
-            Interlocked.Exchange(ref inbox.Committed, maxSeq);
+            Interlocked.Exchange(ref inbox.Delivered, seq);
+            Interlocked.Exchange(ref inbox.Committed, seq);
 
             // Everything up to the adopted position counts as received: it is the contiguous base
             // from here. An adoption at 0 leaves a mark of 0 — "everything from 1 is owed" — which
             // is not the same as having no mark.
-            inbox.RaiseMark(maxSeq);
+            inbox.RaiseMark(seq);
             inbox.NoteEntry();
 
-            _snapshot.ConvSeqs[conversationId] = maxSeq;
+            _snapshot.ConvSeqs[conversationId] = seq;
+            ApplyPendingCommit(conversationId, inbox);
             _snapshotDirty = true;
             FlushCursorsNow();
         }
@@ -1153,15 +1340,58 @@ namespace Cyaim.Im
                 // this device — reads to decide whether these cursors are theirs.
                 _snapshot.Scope = _scope.Key;
                 _store.Save(_snapshot);
+                _failedWrites = 0;
             }
             catch (Exception error)
             {
-                // Losing a write costs duplicate delivery on the next start, which is recoverable;
-                // the session keeps running. Turning it off would not be, so this does not clear
-                // _cursorsUsable — the next flush may well succeed.
+                // Leave it dirty, retry on a timer of its own, and say so — a store that silently
+                // stopped saving looks exactly like one that is working until the next cold start.
+                // "The next flush retries" is not enough: a live first-sight adoption (§5.5) may be
+                // the only write for a long time, and a process killed before any other write
+                // cold-starts with no entry, adopts a newer maxSeq, and loses what landed in between.
+                // This does not clear _cursorsUsable — the next write may well succeed.
+                // 写失败：保持待写、自己安排重试（不等下一次无关的写），并照样报出。
                 _snapshotDirty = true;
+                _failedWrites++;
                 ImLog.Warn("could not persist cursors for " + _scope, error);
+                ScheduleWriteRetry();
+                ImSafeEvent.Raise(
+                    CursorStoreSaveFailed,
+                    new ImCursorStoreException(
+                        _scope,
+                        "cursor store save failed for " + _scope + ": " + error.Message +
+                        "; the SDK keeps the snapshot pending and writes it again (sdk/CONTRACT.md §5.5)",
+                        error));
             }
+        }
+
+        /// <summary>Longest wait between two attempts to write a snapshot the store refused.</summary>
+        private static readonly TimeSpan WriteRetryCeiling = TimeSpan.FromSeconds(30);
+
+        /// <summary>
+        /// After a failed write: try again after the flush interval (1 s when that is zero), doubling
+        /// per consecutive failure to 30 s, until a write succeeds (§5.5). Shares the debounce timer —
+        /// a pending one already covers it. A closed instance schedules nothing: the decision is taken
+        /// here, at the moment of scheduling, not only when the instance is closed.
+        /// </summary>
+        private void ScheduleWriteRetry()
+        {
+            if (!_cursorsUsable || _writesClosed || _flushTimer != null)
+            {
+                return;
+            }
+
+            var baseDelay = _flushInterval > TimeSpan.Zero ? _flushInterval : TimeSpan.FromSeconds(1);
+            var doublings = Math.Max(Math.Min(_failedWrites - 1, 16), 0);
+            var delay = TimeSpan.FromMilliseconds(Math.Min(
+                WriteRetryCeiling.TotalMilliseconds,
+                baseDelay.TotalMilliseconds * Math.Pow(2, doublings)));
+
+            _flushTimer = _dispatcher.Schedule(delay, delegate
+            {
+                _flushTimer = null;
+                FlushCursorsNow();
+            });
         }
 
         private Dictionary<string, long> CommittedMap()
@@ -1201,8 +1431,18 @@ namespace Cyaim.Im
                 ImSafeEvent.Raise(CursorStoreFailed, _loadFailure);
             }
 
+            if (state != ImConnectionState.Open)
+            {
+                // The socket a pending repair retry was for is gone. The next run resets to the
+                // baseline and lists the conversation again (the conversation cursor did not move —
+                // §5.6 step 9), so it takes over.
+                DropRepairRetries();
+            }
+
             if (state == ImConnectionState.Open)
             {
+                _connectionEpoch++;
+
                 // Fire and forget: resume is best-effort by design, and every failure inside it is
                 // handled there. Blocking the state callback on a network round trip would stall
                 // the frame this runs on.
@@ -1301,8 +1541,13 @@ namespace Cyaim.Im
                     catch (Exception error)
                     {
                         // One malformed message must not take this conversation's queue down with
-                        // it; the next arrival re-detects any gap it left behind.
+                        // it; the next arrival re-detects any gap it left behind. A repair that threw
+                        // has not settled (§5.6 step 9).
                         ImLog.Warn("inbox command failed for " + conversationId, error);
+                        if (command.Outcome != null)
+                        {
+                            command.Outcome.TrySetResult(RepairOutcome.Retry);
+                        }
                     }
                 }
             }
@@ -1312,23 +1557,33 @@ namespace Cyaim.Im
             }
         }
 
-        private Task ApplyAsync(string conversationId, Inbox inbox, InboxCommand command)
+        private async Task ApplyAsync(string conversationId, Inbox inbox, InboxCommand command)
         {
             switch (command.Kind)
             {
                 case InboxCommandKind.Arrived:
-                    return DeliverAsync(conversationId, inbox, command.Message);
+                    await DeliverAsync(conversationId, inbox, command.Message).ConfigureAwait(false);
+                    return;
                 case InboxCommandKind.Repair:
-                    return RepairAsync(conversationId, inbox, command.FromSeq, command.ToSeq);
+                    var outcome = await RepairAsync(conversationId, inbox, command.FromSeq, command.ToSeq).ConfigureAwait(false);
+                    if (command.Outcome != null)
+                    {
+                        command.Outcome.TrySetResult(outcome);
+                    }
+
+                    return;
+                case InboxCommandKind.RetryRepair:
+                    await RunRepairRetryAsync(conversationId, inbox, command.Retry).ConfigureAwait(false);
+                    return;
                 default:
-                    return ReconcileAsync(conversationId, inbox, command.FromSeq);
+                    // This device's own send: the same path as a pushed message, minus the handover.
+                    await AdvanceToAsync(conversationId, inbox, command.FromSeq).ConfigureAwait(false);
+                    return;
             }
         }
 
         private async Task DeliverAsync(string conversationId, Inbox inbox, ImMessage message)
         {
-            var known = Interlocked.Read(ref inbox.Delivered);
-
             // seq 0 means the message was never persisted (typing, presence, best-effort chat room
             // traffic): deliver it straight through and never let it move a cursor.
             if (message.Seq == 0)
@@ -1337,28 +1592,89 @@ namespace Cyaim.Im
                 return;
             }
 
-            // Already seen. Duplicates are routine after a reconnect replay and must be silent.
-            if (message.Seq <= known)
+            if (await AdvanceToAsync(conversationId, inbox, message.Seq).ConfigureAwait(false))
             {
-                return;
-            }
-
-            if (known > 0 && message.Seq > known + 1)
-            {
-                // A gap. Repair it before delivering this message, so the game never sees a
-                // conversation jump forward and then fill in behind it.
-                await RepairAsync(conversationId, inbox, known + 1, message.Seq - 1).ConfigureAwait(false);
-            }
-
-            if (message.Seq > Interlocked.Read(ref inbox.Delivered))
-            {
-                Deliver(inbox, message);
+                Emit(message);
             }
         }
 
         /// <summary>
+        /// Brings a conversation up to a seq learned live — a pushed message, or the acknowledgement of
+        /// this device's own send — and says whether that seq is new. One implementation for both, so
+        /// the two cannot drift (sdk/CONTRACT.md §5.5, §5.7).
+        /// </summary>
+        /// <remarks>
+        /// <para>
+        /// <b>First sight</b> (no snapshot entry, nothing received by this process): adopt at
+        /// <c>seq − 1</c> and write that through <b>before</b> anything is handed over (rule B).
+        /// Without the entry the next cold start adopts a newer <c>maxSeq</c> and drops whatever landed
+        /// while the game was closed. Not done while the store is unusable (§5.8) — then the seq simply
+        /// starts the mark.
+        /// </para>
+        /// <para>
+        /// <b>Known, and above <c>deliveredSeq + 1</c></b>: repair the hole first, deliver it, then
+        /// advance — for an own-send acknowledgement as much as for a pushed message. "Known" is not
+        /// "<c>deliveredSeq &gt; 0</c>": a conversation adopted at 0 whose first live seq is 3 owes 1
+        /// and 2.
+        /// </para>
+        /// 实时首见：先按 seq−1 采纳并落盘，再交出；已知会话跳号（推送或自己发送的回执）：先补下面的洞，再推进。
+        /// </remarks>
+        private async Task<bool> AdvanceToAsync(string conversationId, Inbox inbox, long seq)
+        {
+            if (!inbox.Knows && _cursorsUsable)
+            {
+                AdoptFirstSight(conversationId, seq - 1);
+            }
+
+            var delivered = Interlocked.Read(ref inbox.Delivered);
+
+            // Already seen. Duplicates are routine after a reconnect replay and must be silent.
+            if (seq <= delivered)
+            {
+                return false;
+            }
+
+            if (inbox.Knows && seq > delivered + 1)
+            {
+                // A gap. Repair it before delivering this message, so the game never sees a
+                // conversation jump forward and then fill in behind it. Whatever the outcome, this
+                // message is handed over: a failed repair is retried on this connection (§5.10) and
+                // the mark — not the delivered cursor — keeps the hole owed (§5.2(2)).
+                await RepairAsync(conversationId, inbox, delivered + 1, seq - 1).ConfigureAwait(false);
+
+                // The repair may have skipped past this message (an oversized gap moves the cursor to
+                // the far end), in which case it is now a duplicate.
+                if (seq <= Interlocked.Read(ref inbox.Delivered))
+                {
+                    return false;
+                }
+            }
+
+            MarkDelivered(conversationId, inbox, seq);
+            return true;
+        }
+
+        /// <summary>
+        /// <see cref="RepairRangeAsync"/>, plus the same-connection retry when it failed retryably
+        /// (sdk/CONTRACT.md §5.10). Every repair goes through here — live gap, own-send
+        /// acknowledgement, resume run — so the three cannot differ in what happens after a failure.
+        /// Runs on the conversation's own queue.
+        /// </summary>
+        private async Task<RepairOutcome> RepairAsync(string conversationId, Inbox inbox, long fromSeq, long toSeq)
+        {
+            var epoch = _connectionEpoch;
+            var outcome = await RepairRangeAsync(conversationId, inbox, fromSeq, toSeq).ConfigureAwait(false);
+            if (outcome == RepairOutcome.Retry)
+            {
+                ScheduleRepairRetry(conversationId, inbox, toSeq, epoch);
+            }
+
+            return outcome;
+        }
+
+        /// <summary>
         /// Fetches the inclusive range <c>[fromSeq, toSeq]</c> and delivers it in order, paging for
-        /// as long as the server says there is more.
+        /// as long as the server says there is more, and says what it came to.
         /// </summary>
         /// <remarks>
         /// <para>
@@ -1378,13 +1694,19 @@ namespace Cyaim.Im
         /// <see cref="ConversationNeedsReload"/> when the span is too large. A hole nobody is told
         /// about is the same defect as a hole nobody repairs.
         /// </para>
+        /// <para>
+        /// Three outcomes, not two (§5.6 step 9): settled (the window was answered in full, declined as
+        /// oversized, or refused with a terminal code), retry (a retryable code or a transport
+        /// failure), held (a code that a fresh token, an operator, a payment or a restore cures).
+        /// 补洞三种结果：settled / retry / held。
+        /// </para>
         /// </remarks>
-        private async Task RepairAsync(string conversationId, Inbox inbox, long fromSeq, long toSeq)
+        private async Task<RepairOutcome> RepairRangeAsync(string conversationId, Inbox inbox, long fromSeq, long toSeq)
         {
             var span = toSeq - fromSeq + 1;
             if (span <= 0)
             {
-                return;
+                return RepairOutcome.Settled;
             }
 
             if (span > _maxAutoRepair)
@@ -1396,16 +1718,24 @@ namespace Cyaim.Im
                     inbox,
                     toSeq,
                     span.ToString(CultureInfo.InvariantCulture) + " messages behind");
-                return;
+                return RepairOutcome.Settled;
             }
 
             var cursor = fromSeq;
 
-            for (int page = 0; page < _maxRepairPages; page++)
+            for (int page = 0; cursor <= toSeq; page++)
             {
-                if (cursor > toSeq)
+                if (page >= _maxRepairPages)
                 {
-                    return;
+                    // The loop cap is a guard against a server that reports hasMore forever; hitting
+                    // it is a real hole, so it gets the same treatment an oversized gap does rather
+                    // than being swallowed.
+                    SkipForward(
+                        conversationId,
+                        inbox,
+                        toSeq,
+                        "repair did not finish within " + _maxRepairPages.ToString(CultureInfo.InvariantCulture) + " pages");
+                    return RepairOutcome.Settled;
                 }
 
                 var limit = (int)Math.Min(toSeq - cursor + 1, ServerSyncPageLimit);
@@ -1425,15 +1755,10 @@ namespace Cyaim.Im
                 }
                 catch (Exception error)
                 {
-                    // The repair failed — the socket died mid-sync, or the server refused. Return
-                    // without moving the cursor: the caller then delivers what arrived, because a
-                    // chat that stops updating while one msg.sync keeps failing is worse than a
-                    // chat with a hole in it. That hole is real and stays until the app reloads the
-                    // conversation from history, which is why this is the one path here that logs.
-                    ImLog.Warn("gap repair failed for " + conversationId + " [" +
-                               cursor.ToString(CultureInfo.InvariantCulture) + ".." +
-                               toSeq.ToString(CultureInfo.InvariantCulture) + "]", error);
-                    return;
+                    // Leave the gap rather than stalling the conversation — but say what kind of
+                    // failure it was. Pages already handed over stay handed over; the mark kept them
+                    // contiguous or did not move.
+                    return ClassifyRepairFailure(conversationId, inbox, cursor, toSeq, error);
                 }
 
                 var result = ImSyncResult.FromJson(data);
@@ -1453,19 +1778,21 @@ namespace Cyaim.Im
                         highest = message.Seq;
                     }
 
-                    // For a conversation never committed, the duplicate test is the received mark as
-                    // well as the delivered cursor. The live path can push the delivered cursor past
-                    // a hole whose own repair failed (12 handed over, 4..11 never fetched); judged
-                    // against it alone, this window would drop 4..11 as "already seen" and the range
-                    // mark below would then step over them for good. Against the mark, everything
-                    // above it is handed over — the hole once, the seqs above it a second time
-                    // (at-least-once). No mark counts as 0.
-                    // 从未提交的会话按「连续已收到」判重，而不是只看已送达：后者可能已越过一个补洞失败的洞。
-                    var fresh = message.Seq > Interlocked.Read(ref inbox.Delivered) ||
-                                (Interlocked.Read(ref inbox.Committed) <= 0 && message.Seq > inbox.ReceivedSeq);
+                    // The duplicate test is the contiguous received mark, never the delivered cursor,
+                    // for every conversation — committed or not (§5.2(2), rule A). The live path can
+                    // push the delivered cursor past a hole whose own repair failed (12 handed over,
+                    // 4..11 never fetched); judged against it, this window would drop 4..11 as
+                    // "already seen" and the window mark below would then step over them for good.
+                    // Against the mark, everything above it is handed over — the hole once, the seqs
+                    // above it a second time (at-least-once). With no record at all, nothing returned
+                    // is a duplicate.
+                    // 判重一律按「连续已收到」（mark），而不是已送达：后者可能已越过一个补洞失败的洞。
+                    long mark;
+                    var fresh = !inbox.TryGetMark(out mark) || message.Seq > mark;
                     if (fresh)
                     {
-                        Deliver(inbox, message);
+                        MarkDelivered(conversationId, inbox, message.Seq);
+                        Emit(message);
                     }
                 }
 
@@ -1473,40 +1800,243 @@ namespace Cyaim.Im
                 {
                     // The server answered the whole window: seqs in it that did not come back are
                     // hidden from this user, not missing, so the received mark may step over them.
-                    inbox.MarkRangeReceived(cursor, toSeq);
-                    return;
+                    MarkRangeReceived(conversationId, inbox, cursor, toSeq);
+                    return RepairOutcome.Settled;
                 }
 
-                // Only a page that returned something says how far it read. An all-hidden page
-                // does not move the received mark; at worst the next reconnect repairs that stretch
-                // once more.
-                if (highest > 0)
+                if (highest == 0)
                 {
-                    inbox.MarkRangeReceived(cursor, highest);
+                    // Every row of the page was hidden from this user, and there is more. The server
+                    // sets hasMore only when the raw window held `limit` rows, ascending from `cursor`
+                    // with unique seqs — so every seq in [cursor, cursor + limit − 1] that exists was
+                    // in it and is hidden: nothing there is owed, and the next page starts right after
+                    // it (§5.9).
+                    // 整页隐藏且 hasMore：[cursor, cursor+limit−1] 里存在的都被隐藏，从 cursor+limit 续翻。
+                    MarkRangeReceived(conversationId, inbox, cursor, cursor + limit - 1);
+                    cursor += limit;
+                    continue;
                 }
 
-                // Advance past what came back. When the page was empty — every row in the window
-                // hidden from this user — there is no highest seq to go from, and the contract's
-                // "or r.maxSeq" would jump to the end of the conversation and abandon the rest of
-                // the range. seq is gap-free, so the window covered `limit` seqs from `cursor`, and
-                // stepping by the limit is both safe and guaranteed to make progress.
-                var next = highest > 0 ? highest + 1 : cursor + limit;
-                cursor = next > cursor ? next : cursor + 1;
+                if (highest < cursor)
+                {
+                    // No forward progress: hasMore, but the page told us nothing new. Same treatment
+                    // as the page cap.
+                    SkipForward(conversationId, inbox, toSeq, "repair made no progress past seq " +
+                                                              cursor.ToString(CultureInfo.InvariantCulture));
+                    return RepairOutcome.Settled;
+                }
+
+                MarkRangeReceived(conversationId, inbox, cursor, highest);
+                cursor = highest + 1;
             }
 
-            // The loop cap is a guard against a server that reports hasMore forever; hitting it is
-            // a real hole, so it gets the same treatment an oversized gap does rather than being
-            // swallowed.
-            SkipForward(
-                conversationId,
-                inbox,
-                toSeq,
-                "repair did not finish within " + _maxRepairPages.ToString(CultureInfo.InvariantCulture) + " pages");
+            // hasMore on a page that already reached toSeq: the window has been read to its end.
+            return RepairOutcome.Settled;
         }
 
         /// <summary>
-        /// Moves both cursors to <paramref name="toSeq"/> and tells the game the range in between
-        /// was skipped.
+        /// The three-way split of a failed <c>msg.sync</c> (sdk/CONTRACT.md §5.6 step 9, §5.10,
+        /// §7.3–7.4).
+        /// </summary>
+        /// <remarks>
+        /// Held codes (<c>1100</c>–<c>1102</c>, <c>1201</c>, <c>2101</c>, <c>2102</c>) are checked
+        /// first: not settled, not retried here — <c>1201</c>, <c>2101</c> and <c>2102</c> are terminal
+        /// for a business call, but the application comes back and the messages are still on the
+        /// server. A retryable code, or a failure with no code at all (the transport), is retried.
+        /// Anything else is terminal and handled exactly as an oversized range, so one conversation the
+        /// user was removed from cannot hold the conversation cursor back for ever.
+        /// held 码先判：不 settle、不在本连接重试；可重试或无错误码：重试；其余终局码：按超限处理并 settle。
+        /// </remarks>
+        private RepairOutcome ClassifyRepairFailure(string conversationId, Inbox inbox, long fromSeq, long toSeq, Exception error)
+        {
+            var failure = error as ImException;
+            var range = conversationId + " [" + fromSeq.ToString(CultureInfo.InvariantCulture) + ".." +
+                        toSeq.ToString(CultureInfo.InvariantCulture) + "]";
+
+            inbox.LastRepairError = error;
+
+            if (failure != null && IsRepairHeld(failure.Code))
+            {
+                ImLog.Warn("gap repair " + range + " refused with " +
+                           failure.Code.ToString(CultureInfo.InvariantCulture) + "; left for the next conn.sync run");
+                return RepairOutcome.Held;
+            }
+
+            if (failure == null || ImErrorCode.IsRetryable(failure.Code))
+            {
+                ImLog.Warn("gap repair " + range + " failed; retrying on this connection", error);
+                return RepairOutcome.Retry;
+            }
+
+            ImLog.Warn("gap repair " + range + " refused with terminal " +
+                       failure.Code.ToString(CultureInfo.InvariantCulture) + "; skipped as oversized");
+            SkipForward(conversationId, inbox, toSeq, "repair refused with " + failure.Code.ToString(CultureInfo.InvariantCulture));
+            return RepairOutcome.Settled;
+        }
+
+        /// <summary>
+        /// Refusals that neither settle a repair nor are retried on the same connection
+        /// (sdk/CONTRACT.md §7.3, "held for the SDK's own repair" — the only definition). Numeric on
+        /// purpose for 2101 / 2102: the shared error table names them in no client SDK yet, and the
+        /// parity guard requires a code two SDKs name to be named by all five.
+        /// 补洞的 held 码（契约 §7.3 一处定义）：1100–1102、1201、2101、2102。
+        /// </summary>
+        private static bool IsRepairHeld(int code)
+        {
+            return code == ImErrorCode.Unauthorized ||
+                   code == ImErrorCode.TokenExpired ||
+                   code == ImErrorCode.TokenInvalid ||
+                   code == ImErrorCode.AppDisabled ||
+                   code == 2101 ||
+                   code == 2102;
+        }
+
+        /// <summary>
+        /// Arms (or widens) the conversation's retry. One entry per conversation: a second failure
+        /// while one is pending only raises its <c>toSeq</c>, so two failed repairs cost one retry
+        /// request, and the schedule is not pushed back by the second failure.
+        /// </summary>
+        private void ScheduleRepairRetry(string conversationId, Inbox inbox, long toSeq, int epoch)
+        {
+            // A repair that failed because its socket went away belongs to that socket. The next run
+            // takes over; a retry armed now would fire on a connection that never saw the failure.
+            if (epoch != _connectionEpoch || _connection.State != ImConnectionState.Open)
+            {
+                return;
+            }
+
+            var existing = inbox.Retry;
+            if (existing != null && existing.Epoch == epoch)
+            {
+                existing.ToSeq = Math.Max(existing.ToSeq, toSeq);
+                return;
+            }
+
+            if (existing != null && existing.Handle != null)
+            {
+                existing.Handle.Dispose();
+            }
+
+            var entry = new RepairRetry
+            {
+                Attempt = 1,
+                ToSeq = toSeq,
+                Epoch = epoch,
+                LastError = inbox.LastRepairError,
+            };
+            inbox.Retry = entry;
+            ArmRepairRetry(conversationId, inbox, entry);
+        }
+
+        private void ArmRepairRetry(string conversationId, Inbox inbox, RepairRetry entry)
+        {
+            // No cap on attempts (§5.10): the retry ends when it settles or the socket goes. But once
+            // the backoff reaches its 30 s ceiling the game hears about it — once per entry, not every
+            // 30 s — because "this conversation cannot be repaired" is otherwise invisible to it.
+            // 不设次数上限；退避到达 30 秒上限时报一次（每个会话每轮重试一次）。
+            if (!entry.ReportedCeiling && RepairRetryBackoff.BaseFor(entry.Attempt) >= RepairRetryBackoff.Ceiling)
+            {
+                entry.ReportedCeiling = true;
+                var cause = entry.LastError as ImException;
+                ImSafeEvent.Raise(GapRepairStillFailing, new ImGapRepairFailure(
+                    conversationId,
+                    entry.ToSeq,
+                    entry.Attempt,
+                    cause != null ? cause.Code : ImErrorCode.InternalError,
+                    entry.LastError));
+            }
+
+            double sample;
+            lock (_random)
+            {
+                sample = _random.NextDouble();
+            }
+
+            entry.Handle = _dispatcher.Schedule(RepairRetryBackoff.DelayFor(entry.Attempt, sample), delegate
+            {
+                entry.Handle = null;
+                Enqueue(conversationId, InboxCommand.RetryRepairOf(entry));
+            });
+        }
+
+        /// <summary>
+        /// The retry itself, on the conversation's queue (so never concurrently with another repair of
+        /// it). The range is taken <b>now</b>: <c>[mark + 1, max(deliveredSeq, toSeq)]</c> — a live
+        /// message that moved the delivered cursor meanwhile widens it, and the <c>toSeq</c> term
+        /// reaches a hole a resume run failed on, which lies entirely above the just-reset delivered
+        /// cursor. Calls <see cref="RepairRangeAsync"/> directly, so a failure is not registered twice.
+        /// </summary>
+        private async Task RunRepairRetryAsync(string conversationId, Inbox inbox, RepairRetry entry)
+        {
+            if (!IsLiveRetry(inbox, entry))
+            {
+                return;
+            }
+
+            long mark;
+            if (!inbox.TryGetMark(out mark))
+            {
+                inbox.Retry = null;
+                return;
+            }
+
+            var fromSeq = mark + 1;
+            var toSeq = Math.Max(Interlocked.Read(ref inbox.Delivered), entry.ToSeq);
+
+            // Empty: something else (a live repair, a wider window) closed the hole meanwhile.
+            var outcome = toSeq < fromSeq
+                ? RepairOutcome.Settled
+                : await RepairRangeAsync(conversationId, inbox, fromSeq, toSeq).ConfigureAwait(false);
+
+            // Dropped while the request was out (socket closed, logout): the next run owns it now.
+            if (!IsLiveRetry(inbox, entry))
+            {
+                return;
+            }
+
+            if (outcome == RepairOutcome.Retry)
+            {
+                entry.LastError = inbox.LastRepairError;
+                entry.Attempt++;
+                ArmRepairRetry(conversationId, inbox, entry);
+                return;
+            }
+
+            // Settled, or held for a fresh token / re-enabling: either way not retried on this socket.
+            inbox.Retry = null;
+            inbox.LastRepairError = null;
+        }
+
+        private bool IsLiveRetry(Inbox inbox, RepairRetry entry)
+        {
+            return inbox.Retry == entry &&
+                   entry.Epoch == _connectionEpoch &&
+                   _connection.State == ImConnectionState.Open;
+        }
+
+        /// <summary>Cancels every pending retry and its timer. On leaving Open, on Disconnect and logout.</summary>
+        private void DropRepairRetries()
+        {
+            lock (_inboxes)
+            {
+                foreach (var entry in _inboxes)
+                {
+                    var inbox = entry.Value;
+                    if (inbox.Retry != null && inbox.Retry.Handle != null)
+                    {
+                        inbox.Retry.Handle.Dispose();
+                        inbox.Retry.Handle = null;
+                    }
+
+                    inbox.Retry = null;
+                    inbox.LastRepairError = null;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Moves both cursors and the mark to <paramref name="toSeq"/>, commits, and tells the game
+        /// the range in between was skipped.
         /// </summary>
         /// <remarks>
         /// Both halves are mandatory. Skipping the cursor advance makes every later message look
@@ -1527,37 +2057,12 @@ namespace Cyaim.Im
             inbox.RaiseMark(toSeq);
 
             // The SDK commits here itself, which it otherwise never does, because there is nothing
-            // for the game to store: these messages were never delivered and never will be.
+            // for the game to store: these messages were never delivered and never will be. The mark
+            // is at toSeq now, so the commit lands, and a held commit it covers lands with it.
             CommitInternal(conversationId, toSeq);
+            ApplyPendingCommit(conversationId, inbox);
 
             RaiseNeedsReload(conversationId);
-        }
-
-        /// <summary>
-        /// Moves the delivered cursor to a seq learned from something other than a delivered message
-        /// — this device's own send — repairing anything skipped on the way.
-        /// </summary>
-        private async Task ReconcileAsync(string conversationId, Inbox inbox, long seq)
-        {
-            var known = Interlocked.Read(ref inbox.Delivered);
-            if (seq <= known)
-            {
-                return;
-            }
-
-            if (known > 0 && seq > known + 1)
-            {
-                await RepairAsync(conversationId, inbox, known + 1, seq - 1).ConfigureAwait(false);
-            }
-
-            if (seq > Interlocked.Read(ref inbox.Delivered))
-            {
-                Interlocked.Exchange(ref inbox.Delivered, seq);
-            }
-
-            // Our own send counts as received, contiguously like any other seq: if the repair above
-            // failed, the mark stays below the hole.
-            inbox.NoteReceived(seq);
         }
 
         // ---------------------------------------------------------- internals: resume
@@ -1596,11 +2101,16 @@ namespace Cyaim.Im
 
                 // §5.2 invariant 2. Without this the redelivered messages are dropped as duplicates
                 // by the very cursor that was too far ahead, and the repair achieves nothing.
-                ResetDeliveredToCommitted();
+                ResetDeliveredToBaseline();
 
                 string cursor = null;
                 var runMaxUpdatedAt = _snapshot.ConversationCursor;
                 var completed = false;
+
+                // Rule C (§5.6 steps 8–9): one repair of this run that did not settle keeps the
+                // conversation cursor where it was, so the next run lists that conversation again
+                // even if it has gone quiet. Each repair reports through its conversation's queue.
+                var outcomes = new List<Task<RepairOutcome>>();
 
                 for (int page = 0; page < MaxResumePages; page++)
                 {
@@ -1623,7 +2133,7 @@ namespace Cyaim.Im
                     }
 
                     var result = ImResumeResult.FromJson(data);
-                    ApplyResumePage(result, ref runMaxUpdatedAt);
+                    ApplyResumePage(result, ref runMaxUpdatedAt, outcomes);
 
                     if (!result.HasMore)
                     {
@@ -1643,7 +2153,26 @@ namespace Cyaim.Im
                     cursor = result.NextCursor;
                 }
 
-                if (completed && runMaxUpdatedAt > _snapshot.ConversationCursor)
+                if (!completed)
+                {
+                    return;
+                }
+
+                var outcomesOf = await Task.WhenAll(outcomes).ConfigureAwait(false);
+                for (int i = 0; i < outcomesOf.Length; i++)
+                {
+                    if (outcomesOf[i] != RepairOutcome.Settled)
+                    {
+                        // Re-reading a page costs nothing; advancing past an unrepaired conversation
+                        // means the server never lists it again while it stays quiet. A same-connection
+                        // retry that later succeeds does not move it either: this run is over, and the
+                        // next one re-reads the same pages for free.
+                        return;
+                    }
+                }
+
+                if (generation == Volatile.Read(ref _resumeGeneration) &&
+                    runMaxUpdatedAt > _snapshot.ConversationCursor)
                 {
                     _snapshot.ConversationCursor = runMaxUpdatedAt;
                     MarkCursorsDirty();
@@ -1661,7 +2190,7 @@ namespace Cyaim.Im
         /// <summary>Conversations pages one resume run may read before giving up.</summary>
         private const int MaxResumePages = 200;
 
-        private void ApplyResumePage(ImResumeResult result, ref long runMaxUpdatedAt)
+        private void ApplyResumePage(ImResumeResult result, ref long runMaxUpdatedAt, List<Task<RepairOutcome>> outcomes)
         {
             var maxSeqById = new Dictionary<string, long>(StringComparer.Ordinal);
             var planned = new Dictionary<string, long>(StringComparer.Ordinal);
@@ -1690,19 +2219,14 @@ namespace Cyaim.Im
                     continue;
                 }
 
-                // Known to us. The server only reports a gap when it was told a non-zero position,
-                // so a conversation we have delivered but never committed produces no gapsFrom
-                // entry at all — computing the range ourselves covers that case as well as the one
-                // the server does report, and the two agree everywhere they overlap. The range starts
-                // past the committed seq once there is one; for a conversation never committed, past
-                // what this process received contiguously (§5.2) — not from 1, which replays the
-                // whole history on every reconnect.
-                // 从未提交的会话从「本进程已收到的连续高水位 + 1」补起，而不是从 1。
-                var from = BaselineOf(view.ConversationId) + 1;
-                if (view.MaxSeq >= from)
-                {
-                    planned[view.ConversationId] = from;
-                }
+                // Known: the range is ours to compute, from the baseline max(committed, mark)
+                // (§5.6 step 3, rule A). The server diffs gapsFrom against convSeqs — the committed
+                // seq — and only for a position above zero, so its entry is absent for a conversation
+                // never committed and too low for one this process has received past its commit (a
+                // replay of what was already handed over). Recorded even when the range is empty, so
+                // that a gapsFrom entry below the baseline cannot win in step 4.
+                // 已知会话一律自算起点 baseline+1；空区间也记下，免得服务端那个更低的 gapsFrom 顶上来。
+                planned[view.ConversationId] = BaselineOf(view.ConversationId) + 1;
             }
 
             foreach (var gap in result.GapsFrom)
@@ -1726,19 +2250,17 @@ namespace Cyaim.Im
                     continue;
                 }
 
-                Enqueue(repair.Key, InboxCommand.Repair(repair.Value, toSeq));
+                // Not settled unless the repair says so — a step that threw inside the queue counts
+                // as failed (DrainAsync answers Retry for it).
+                var outcome = new TaskCompletionSource<RepairOutcome>();
+                outcomes.Add(outcome.Task);
+                Enqueue(repair.Key, InboxCommand.Repair(repair.Value, toSeq, outcome));
             }
         }
 
         /// <summary>
-        /// True when neither the restored snapshot nor this process has ever held a position for
-        /// this conversation.
+        /// Where a reconnect resumes this conversation from: <c>max(committed, mark)</c> (§5.2(2)).
         /// </summary>
-        /// <remarks>
-        /// The in-process half matters: a conversation delivered live on this socket but never
-        /// committed has no snapshot entry, and treating it as first sight on the next reconnect
-        /// would adopt the server's newest seq and drop everything the game had not stored yet.
-        /// </remarks>
         private long BaselineOf(string conversationId)
         {
             lock (_inboxes)
@@ -1748,41 +2270,45 @@ namespace Cyaim.Im
             }
         }
 
+        /// <summary>
+        /// True when neither the restored snapshot nor this process has ever held a position for
+        /// this conversation (§5.5).
+        /// </summary>
+        /// <remarks>
+        /// The in-process half matters: a conversation delivered live on this socket but never
+        /// committed has no snapshot entry, and treating it as first sight on the next reconnect
+        /// would adopt the server's newest seq and drop everything the game had not stored yet.
+        /// </remarks>
         private bool IsFirstSight(string conversationId)
         {
-            if (_snapshot.ConvSeqs.ContainsKey(conversationId))
-            {
-                return false;
-            }
-
             lock (_inboxes)
             {
                 Inbox inbox;
-                return !_inboxes.TryGetValue(conversationId, out inbox) || inbox.ReceivedSeq <= 0;
+                return !_inboxes.TryGetValue(conversationId, out inbox) || !inbox.Knows;
             }
         }
 
         /// <summary>
-        /// §5.2 invariant 2: rewinds every delivered cursor before the server is asked what we are
-        /// missing — to the committed seq, or, for a conversation never committed, to what this
-        /// process received contiguously.
+        /// §5.2 invariant 2: <c>deliveredSeq := max(committedSeq, mark)</c> for <b>every</b>
+        /// conversation, before the server is asked what we are missing (rule A).
         /// </summary>
         /// <remarks>
-        /// A never-committed conversation has no committed position to go back to, and going back to
-        /// zero both replays everything this process already handed over and lets the first live
-        /// message after the reconnect skip gap detection altogether. Conversations that have
-        /// committed keep the at-least-once redelivery of everything past their committed seq.
+        /// Without it the repaired messages are dropped as duplicates by the very cursor that was too
+        /// far ahead: the live path can carry the delivered cursor past a hole whose repair failed. The
+        /// baseline is the mark and not the committed seq for a committed conversation too: going back
+        /// to the commit would hand over again, on every reconnect, everything shown but not yet
+        /// committed. Going back to the mark (never past a hole) costs nothing in safety: what lies
+        /// below it was handed over, and only Commit decides what a cold start replays.
+        /// 所有会话的重连基线都是 max(committedSeq, mark)：同一进程内交给过应用的不因重连再交一次。
         /// </remarks>
-        private void ResetDeliveredToCommitted()
+        private void ResetDeliveredToBaseline()
         {
             lock (_inboxes)
             {
                 foreach (var entry in _inboxes)
                 {
                     var inbox = entry.Value;
-                    var committed = Interlocked.Read(ref inbox.Committed);
-                    var received = inbox.ReceivedSeq;
-                    Interlocked.Exchange(ref inbox.Delivered, committed <= 0 && received > 0 ? received : committed);
+                    Interlocked.Exchange(ref inbox.Delivered, inbox.BaselineSeq);
                 }
             }
         }
@@ -1792,21 +2318,6 @@ namespace Cyaim.Im
         private static int CompareBySeq(ImMessage left, ImMessage right)
         {
             return left.Seq.CompareTo(right.Seq);
-        }
-
-        private void Deliver(Inbox inbox, ImMessage message)
-        {
-            // Only ever forward: a repair of a never-committed conversation can hand over a seq
-            // below the delivered cursor (a hole the live path stepped past), and that must not
-            // pull the cursor back under messages already handed over.
-            if (message.Seq > Interlocked.Read(ref inbox.Delivered))
-            {
-                Interlocked.Exchange(ref inbox.Delivered, message.Seq);
-            }
-
-            inbox.NoteReceived(message.Seq);
-
-            Emit(message);
         }
 
         private void Emit(ImMessage message)
@@ -1827,6 +2338,22 @@ namespace Cyaim.Im
             Arrived = 0,
             Repair = 1,
             Reconcile = 2,
+            RetryRepair = 3,
+        }
+
+        /// <summary>
+        /// What a repair came to — three outcomes, not two (sdk/CONTRACT.md §5.6 step 9, §5.10).
+        /// </summary>
+        private enum RepairOutcome
+        {
+            /// <summary>Answered in full, declined as oversized, or refused with a terminal code.</summary>
+            Settled = 0,
+
+            /// <summary>A retryable code or a transport failure: retried on this connection with backoff.</summary>
+            Retry = 1,
+
+            /// <summary>A held code (§7.3): not settled and not retried on this connection.</summary>
+            Held = 2,
         }
 
         private sealed class InboxCommand
@@ -1836,20 +2363,52 @@ namespace Cyaim.Im
             internal long FromSeq;
             internal long ToSeq;
 
+            /// <summary>Where a resume-run repair reports what it came to; null for every other command.</summary>
+            internal TaskCompletionSource<RepairOutcome> Outcome;
+
+            internal RepairRetry Retry;
+
             internal static InboxCommand Arrived(ImMessage message)
             {
                 return new InboxCommand { Kind = InboxCommandKind.Arrived, Message = message };
             }
 
-            internal static InboxCommand Repair(long fromSeq, long toSeq)
+            internal static InboxCommand Repair(long fromSeq, long toSeq, TaskCompletionSource<RepairOutcome> outcome)
             {
-                return new InboxCommand { Kind = InboxCommandKind.Repair, FromSeq = fromSeq, ToSeq = toSeq };
+                return new InboxCommand { Kind = InboxCommandKind.Repair, FromSeq = fromSeq, ToSeq = toSeq, Outcome = outcome };
             }
 
             internal static InboxCommand Reconcile(long seq)
             {
                 return new InboxCommand { Kind = InboxCommandKind.Reconcile, FromSeq = seq };
             }
+
+            internal static InboxCommand RetryRepairOf(RepairRetry retry)
+            {
+                return new InboxCommand { Kind = InboxCommandKind.RetryRepair, Retry = retry };
+            }
+        }
+
+        /// <summary>One conversation's pending same-connection repair retry (§5.10). Dispatcher thread only.</summary>
+        private sealed class RepairRetry
+        {
+            /// <summary>1-based number of the retry this entry will run next.</summary>
+            internal int Attempt;
+
+            /// <summary>Highest <c>toSeq</c> of the failed repairs folded into this entry.</summary>
+            internal long ToSeq;
+
+            /// <summary>The connection it belongs to; a retry never outlives its socket.</summary>
+            internal int Epoch;
+
+            /// <summary>Pending timer, or null while the retry waits in (or runs on) the conversation's queue.</summary>
+            internal IDisposable Handle;
+
+            /// <summary>The most recent failure, for the one report at the backoff ceiling.</summary>
+            internal Exception LastError;
+
+            /// <summary>Whether this entry has reported reaching the 30 s ceiling — once per entry.</summary>
+            internal bool ReportedCeiling;
         }
 
         /// <summary>
@@ -1872,6 +2431,18 @@ namespace Cyaim.Im
 
             /// <summary>True while a command for this conversation is awaiting the network.</summary>
             internal bool Draining;
+
+            /// <summary>
+            /// A commit the game asked for that is still waiting for the mark (§5.2(4)); 0 if none.
+            /// Dispatcher thread only.
+            /// </summary>
+            internal long PendingCommit;
+
+            /// <summary>This conversation's pending same-connection repair retry, or null.</summary>
+            internal RepairRetry Retry;
+
+            /// <summary>The last <c>msg.sync</c> failure, for the retry's one report at the ceiling.</summary>
+            internal Exception LastRepairError;
 
             /// <summary>"No received mark yet" — kept apart from a mark of 0 on purpose.</summary>
             private const long NoMark = -1;
@@ -1901,28 +2472,44 @@ namespace Cyaim.Im
             /// </summary>
             private bool _hasEntry;
 
-            /// <summary>The received mark, or 0 when this process has none.</summary>
-            internal long ReceivedSeq
+            /// <summary>
+            /// Not first sight (§5.5): the snapshot, an adoption or a commit gave it an entry, or this
+            /// process has received something in it.
+            /// </summary>
+            internal bool Knows
             {
                 get
                 {
                     lock (_markLock)
                     {
-                        return _received == NoMark ? 0 : _received;
+                        return _hasEntry || _received != NoMark;
                     }
                 }
             }
 
             /// <summary>
-            /// The position a reconnect resumes this conversation from: the committed seq once the
-            /// game has committed anything, otherwise the received mark.
+            /// The position a reconnect resumes this conversation from, for every conversation:
+            /// <c>max(committed, mark)</c> (sdk/CONTRACT.md §5.2(2), rule A).
             /// </summary>
             internal long BaselineSeq
             {
                 get
                 {
-                    var committed = Interlocked.Read(ref Committed);
-                    return committed > 0 ? committed : ReceivedSeq;
+                    long mark;
+                    TryGetMark(out mark);
+                    return Math.Max(Interlocked.Read(ref Committed), mark);
+                }
+            }
+
+            /// <summary>
+            /// Where the mark stands, or false when there is no record at all — "no record" and "a
+            /// record of 0" are different answers (§5.2(2)) and are never collapsed into one default.
+            /// </summary>
+            internal bool TryGetMark(out long mark)
+            {
+                lock (_markLock)
+                {
+                    return TryGetMarkBase(out mark);
                 }
             }
 
@@ -1939,17 +2526,19 @@ namespace Cyaim.Im
             /// A seq was handed to the game (or is this device's own send). Moves the mark only
             /// contiguously; the first seq for a conversation with no base starts it.
             /// </summary>
-            internal void NoteReceived(long seq)
+            /// <returns>True when the mark moved.</returns>
+            internal bool NoteReceived(long seq)
             {
                 lock (_markLock)
                 {
                     long mark;
                     if (!TryGetMarkBase(out mark))
                     {
-                        // Nothing held for this conversation: the first seq is where the mark
-                        // starts. What came before it was never shown here, as with an adoption.
+                        // Nothing held for this conversation (only reachable when the store is
+                        // unusable, so there was no live first-sight adoption): the first seq is where
+                        // the mark starts. What came before it was never shown here.
                         _received = seq;
-                        return;
+                        return true;
                     }
 
                     // Contiguous only. A seq past a hole does not move the mark — taking the
@@ -1958,7 +2547,10 @@ namespace Cyaim.Im
                     if (seq == mark + 1)
                     {
                         _received = seq;
+                        return true;
                     }
+
+                    return false;
                 }
             }
 
@@ -1967,11 +2559,12 @@ namespace Cyaim.Im
             /// it that did not come back are hidden from this user, not missing, so the mark may step
             /// over them — but only when the range starts at or below the mark's next seq.
             /// </summary>
-            internal void MarkRangeReceived(long fromSeq, long throughSeq)
+            /// <returns>True when the mark moved.</returns>
+            internal bool MarkRangeReceived(long fromSeq, long throughSeq)
             {
                 if (throughSeq <= 0 || throughSeq < fromSeq)
                 {
-                    return;
+                    return false;
                 }
 
                 lock (_markLock)
@@ -1979,13 +2572,16 @@ namespace Cyaim.Im
                     long mark;
                     if (!TryGetMarkBase(out mark))
                     {
-                        return;
+                        return false;
                     }
 
                     if (fromSeq <= mark + 1 && throughSeq > mark)
                     {
                         _received = throughSeq;
+                        return true;
                     }
+
+                    return false;
                 }
             }
 
@@ -2025,5 +2621,66 @@ namespace Cyaim.Im
                 return false;
             }
         }
+    }
+
+    /// <summary>
+    /// The same-connection gap-repair retry schedule (sdk/CONTRACT.md §5.10) — a different schedule
+    /// from the reconnect one, on purpose: the reconnect spreads a whole fleet across a node coming
+    /// back up, while this retries one conversation's <c>msg.sync</c> on a socket that is still open.
+    /// 1 s, doubling, base pinned at 30 s, ±20 % jitter around the base (a single wait at the ceiling
+    /// is 24–36 s).
+    /// 同连接补洞重试：1 秒起、每次翻倍、基数封顶 30 秒、围绕基数 ±20% 抖动——与重连的全抖动不是一套。
+    /// </summary>
+    internal static class RepairRetryBackoff
+    {
+        internal static readonly TimeSpan First = TimeSpan.FromSeconds(1);
+        internal static readonly TimeSpan Ceiling = TimeSpan.FromSeconds(30);
+        internal const double Jitter = 0.2;
+
+        /// <summary>The un-jittered base for the 1-based <paramref name="attempt"/>-th retry: 1, 2, 4, 8, 16, then 30 s for good.</summary>
+        internal static TimeSpan BaseFor(int attempt)
+        {
+            // Exponent clamped before it is used, so a conversation that fails for an hour cannot overflow it.
+            var doublings = Math.Min(Math.Max(attempt - 1, 0), 5);
+            var ms = Math.Min(Ceiling.TotalMilliseconds, First.TotalMilliseconds * Math.Pow(2, doublings));
+            return TimeSpan.FromMilliseconds(ms);
+        }
+
+        /// <summary>The base ×[0.8, 1.2]; <paramref name="sample"/> is uniform in [0, 1).</summary>
+        internal static TimeSpan DelayFor(int attempt, double sample)
+        {
+            return TimeSpan.FromMilliseconds(BaseFor(attempt).TotalMilliseconds * (1 - Jitter + 2 * Jitter * sample));
+        }
+    }
+
+    /// <summary>
+    /// Raised through <see cref="ImClient.GapRepairStillFailing"/>: a conversation's gap repair has
+    /// failed long enough on this connection for its retry to reach the 30 s ceiling.
+    /// </summary>
+    public sealed class ImGapRepairFailure
+    {
+        internal ImGapRepairFailure(string conversationId, long toSeq, int attempts, int code, Exception lastError)
+        {
+            ConversationId = conversationId;
+            ToSeq = toSeq;
+            Attempts = attempts;
+            Code = code;
+            LastError = lastError;
+        }
+
+        /// <summary>The conversation whose hole is still open.</summary>
+        public string ConversationId { get; private set; }
+
+        /// <summary>The highest seq the retry is trying to reach.</summary>
+        public long ToSeq { get; private set; }
+
+        /// <summary>Failed attempts so far, the first repair included.</summary>
+        public int Attempts { get; private set; }
+
+        /// <summary>The last failure's error code, or <see cref="ImErrorCode.InternalError"/> when it had none (a transport failure).</summary>
+        public int Code { get; private set; }
+
+        /// <summary>The most recent failure.</summary>
+        public Exception LastError { get; private set; }
     }
 }

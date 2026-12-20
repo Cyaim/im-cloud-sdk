@@ -582,7 +582,14 @@ namespace Cyaim.Im.Tests
         {
             Saves++;
             _stored = snapshot.Clone();
+            History.Add(snapshot.Clone());
         }
+
+        /// <summary>
+        /// Every snapshot written, oldest first — for the rules that are about what no write ever
+        /// carried (a commit over a hole, a conversation cursor past an unsettled repair).
+        /// </summary>
+        internal readonly List<ImCursorSnapshot> History = new List<ImCursorSnapshot>();
     }
 
     /// <summary>A backoff with no randomness, so a reconnect lands at a time the test chose.</summary>

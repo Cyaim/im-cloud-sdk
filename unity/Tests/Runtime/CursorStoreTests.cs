@@ -313,15 +313,28 @@ namespace Cyaim.Im.Tests
             }
         }
 
-        /// <summary>§10.7 <c>deliveredResetsToCommittedOnReconnect</c>.</summary>
+        /// <summary>§10.7 <c>deliveredResetsToBaselineOnReconnect</c>.</summary>
         /// <remarks>
-        /// Without the rewind the repaired messages are dropped as duplicates by the very cursor
-        /// that was too far ahead, and the repair achieves nothing at all.
+        /// <para>
+        /// The reset is to <c>max(committedSeq, mark)</c> (§5.2(2)): what this process handed over is
+        /// not handed over again because the socket reconnected, and the server's gapsFrom (computed
+        /// from the committed seq) does not drag the repair back below it. A new process has no mark,
+        /// so it replays everything above the committed seq.
+        /// </para>
+        /// <para>
+        /// Until 2026-12-20 this case was <c>deliveredResetsToCommittedOnReconnect</c>
+        /// (<c>A_message_delivered_but_never_committed_is_delivered_again_after_a_reconnect</c>) and
+        /// asserted the opposite for the same process: delivered rewound to 4, and 5 came twice.
+        /// 重连回到 max(已提交, mark)：同一进程内不重放；冷启动从已提交处重放。
+        /// </para>
         /// </remarks>
         [Test]
-        public void A_message_delivered_but_never_committed_is_delivered_again_after_a_reconnect()
+        public void deliveredResetsToBaselineOnReconnect()
         {
-            using (var harness = new ImTestHarness())
+            var store = new RecordingCursorStore().Seed("c1", 3);
+            ImCursorSnapshot saved;
+
+            using (var harness = new ImTestHarness(null, store))
             {
                 var delivered = new List<long>();
                 harness.Client.MessageReceived += delegate(ImMessage m) { delivered.Add(m.Seq); };
@@ -330,24 +343,39 @@ namespace Cyaim.Im.Tests
                 harness.PushMessage("c1", 4);
                 harness.PushMessage("c1", 5);
 
-                // The application stored 4 and was killed before it stored 5.
-                harness.Commit("c1", 4);
-
                 harness.Reconnect();
 
-                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(4),
-                    "the delivered cursor rewinds to what was actually stored");
-                Assert.That(harness.LastResume["convSeqs"]["c1"].WireLong(), Is.EqualTo(4));
+                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(5), "the baseline is the mark, not committedSeq");
+                Assert.That(harness.LastResume["convSeqs"]["c1"].WireLong(), Is.EqualTo(3), "convSeqs still reports committedSeq");
 
                 harness.AnswerResume(ImFrames.ResumePage(
                     JsonValue.NewArray().Add(ImFrames.Conversation("c1", 5, Newest)),
-                    JsonValue.NewObject().Set("c1", 5L)));
+                    JsonValue.NewObject().Set("c1", 4L)));
 
-                harness.Socket.Reply("msg.sync", ImFrames.SyncPage("c1", false, 5, 5));
-                harness.Pump();
+                Assert.That(harness.Socket.CountOf("msg.sync"), Is.Zero, "nothing owed above the baseline");
+                Assert.That(delivered, Is.EqualTo(new long[] { 4, 5 }));
+                saved = store.Stored;
+            }
 
-                Assert.That(delivered, Is.EqualTo(new long[] { 4, 5, 5 }),
-                    "delivery is at-least-once; be idempotent on messageId");
+            // A cold start on the same store: no mark, so the baseline is committedSeq and 4, 5 come again.
+            using (var restarted = new ImTestHarness(null, new RecordingCursorStore().Seed("c1", saved.ConvSeqs["c1"])))
+            {
+                var delivered = new List<long>();
+                restarted.Client.MessageReceived += delegate(ImMessage m) { delivered.Add(m.Seq); };
+                restarted.Connect(answerResume: false);
+
+                Assert.That(restarted.LastResume["convSeqs"]["c1"].WireLong(), Is.EqualTo(3));
+                Assert.That(restarted.Client.DeliveredSeqOf("c1"), Is.EqualTo(3));
+
+                restarted.AnswerResume(ImFrames.ResumePage(
+                    JsonValue.NewArray().Add(ImFrames.Conversation("c1", 5, Newest)),
+                    JsonValue.NewObject().Set("c1", 4L)));
+                Assert.That(restarted.Socket.LastBody("msg.sync")["fromSeq"].WireLong(), Is.EqualTo(4));
+                restarted.Socket.Reply("msg.sync", ImFrames.SyncPage("c1", false, 5, 4, 5));
+                restarted.Pump();
+
+                Assert.That(delivered, Is.EqualTo(new long[] { 4, 5 }),
+                    "delivery is at-least-once across a cold start; be idempotent on messageId");
             }
         }
 
@@ -371,9 +399,10 @@ namespace Cyaim.Im.Tests
 
                 harness.Reconnect();
 
-                // Nothing was committed, so convSeqs cannot mention c1 and the server cannot
-                // compute a gap for it. The client has to work the range out for itself.
-                Assert.That(harness.LastResume["convSeqs"].Has("c1"), Is.False);
+                // Nothing was committed: convSeqs carries only the live first-sight adoption at
+                // seq − 1 (§5.5), from which the server computes no gap that helps. The client has to
+                // work the range out for itself. (Until 2026-12-20 convSeqs did not mention c1 at all.)
+                Assert.That(harness.LastResume["convSeqs"]["c1"].WireLong(), Is.EqualTo(2));
 
                 harness.AnswerResume(ImFrames.ResumePage(
                     JsonValue.NewArray().Add(ImFrames.Conversation("c1", 6, Newest))));
@@ -493,9 +522,23 @@ namespace Cyaim.Im.Tests
                 harness.Commit("c1", 12);
                 harness.Commit("c1", 41);
 
-                Assert.That(harness.Client.CommittedSeqOf("c1"), Is.EqualTo(41));
-                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(41),
+                // 40 had no record, so it establishes the position the way an adoption does (§5.2(4)),
+                // delivered included. 41 is above what anything has received since, so it is held —
+                // not lost — until the mark reaches it. (Until 2026-12-20 41 landed at once.)
+                Assert.That(harness.Client.CommittedSeqOf("c1"), Is.EqualTo(40));
+                Assert.That(harness.Client.DeliveredSeqOf("c1"), Is.EqualTo(40),
                     "committed can never exceed delivered, so delivered comes up to meet it");
+
+                harness.Connect(answerResume: false);
+                Assert.That(harness.LastResume["convSeqs"]["c1"].WireLong(), Is.EqualTo(40));
+                harness.AnswerResume(ImFrames.ResumePage(
+                    JsonValue.NewArray().Add(ImFrames.Conversation("c1", 42, Newest)),
+                    JsonValue.NewObject().Set("c1", 41L)));
+                Assert.That(harness.Socket.LastBody("msg.sync")["fromSeq"].WireLong(), Is.EqualTo(41));
+                harness.Socket.Reply("msg.sync", ImFrames.SyncPage("c1", false, 42, 41, 42));
+                harness.Pump();
+
+                Assert.That(harness.Client.CommittedSeqOf("c1"), Is.EqualTo(41), "the held commit lands once the mark reaches it");
             }
         }
 
@@ -603,9 +646,15 @@ namespace Cyaim.Im.Tests
             {
                 harness.Connect();
                 harness.PushMessage("c1", 1);
+                harness.PushMessage("c1", 2);
 
+                // Live first sight of 1 is an adoption at 0, written at once (§5.5); that is the one
+                // write the debounce may not hold. Every commit after it waits. (Until 2026-12-20 the
+                // count here was zero and only 1 was pushed — a commit of 2 is now held until 2 has
+                // been received, §5.2(4).)
+                var adoptionWrites = store.Saves;
                 harness.Commit("c1", 1);
-                Assert.That(store.Saves, Is.Zero, "a player scrolling a busy group must not write once per message");
+                Assert.That(store.Saves, Is.EqualTo(adoptionWrites), "a player scrolling a busy group must not write once per message");
 
                 harness.Advance(TimeSpan.FromSeconds(1));
                 Assert.That(store.StoredSeq("c1"), Is.EqualTo(1));
