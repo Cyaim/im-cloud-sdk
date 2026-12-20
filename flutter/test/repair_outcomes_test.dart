@@ -660,7 +660,7 @@ void main() {
       await settle();
 
       await clock.run(() =>
-          opened.client.sendRequest(ImSendMessageRequest.text('hi', conversationId: 'c1')));
+          opened.client.msg.send(ImSendMessageRequest.text('hi', conversationId: 'c1')));
       await opened.client.commit('c1', k + 3);
       await pumpUntil(() => opened.on('msg.sync').length == 1);
       opened.refuse(opened.on('msg.sync')[0], ImErrorCode.serviceUnavailable);
@@ -960,6 +960,75 @@ void main() {
       await settle(20);
       expect(store.writes, hasLength(writes), reason: 'A writes nothing after it was disconnected');
       expect(store.persisted.convSeqs['c9'], 99);
+    });
+
+    test('P9 (failed load) a commit while the store failed to load is not written over it', () async {
+      // The store holds two conversations; reading it fails once (a transient read error). The
+      // snapshot was never read, so memory knows only what this session touches. Writing that whole
+      // would replace {c1: 5, c2: 10} with {c1: 6}; the next cold start would then take c2 as first
+      // sight at a newer maxSeq and lose 11..15 for good (CONTRACT §5.2(4), as TypeScript's
+      // `failed`).
+      final RecordingCursorStore store = RecordingCursorStore(
+        initial: const ImCursorSnapshot(convSeqs: <String, int>{'c1': 5, 'c2': 10}),
+        failLoad: true,
+      );
+      final Opened a = await openClient(manualGateway(), store: store);
+      expect(a.client.cursorsFrozen, isTrue);
+      expect(store.loads, 1, reason: 'the first connect tries once, not again when it opens');
+      a.replyResume(listing(<Map<String, dynamic>>[]));
+      a.push('c1', 6);
+      await pumpUntil(() => a.delivered.length == 1);
+      await a.client.commit('c1', 6);
+      await settle();
+      expect(a.client.committedSeq('c1'), 6, reason: 'the commit is kept in memory');
+      await a.client.disconnect();
+      await settle();
+      expect(store.writes, isEmpty, reason: 'nothing written while the snapshot was never read');
+      expect(store.persisted.convSeqs, <String, int>{'c1': 5, 'c2': 10});
+
+      // Cold start, the store reads fine: c2 is known at 10 and 11..15 are repaired.
+      store.failLoad = false;
+      final Opened b = await openClient(manualGateway(), store: store);
+      expect(b.on('conn.sync').first.body['convSeqs'], <String, dynamic>{'c1': 5, 'c2': 10});
+      b.replyResume(listing(<Map<String, dynamic>>[
+        conversationView('c2', maxSeq: 15, updatedAt: T),
+      ]));
+      await pumpUntil(() => b.on('msg.sync').isNotEmpty, because: 'c2 was adopted at maxSeq');
+      final FakeRequest repair = b.on('msg.sync').first;
+      expect(repair.body['conversationId'], 'c2');
+      expect(repair.body['fromSeq'], 11);
+      expect(repair.body['toSeq'], 15);
+      b.reply(repair, window('c2', 11, 15));
+      await pumpUntil(() => b.delivered.length == 5);
+      expect(b.seqs, <int>[11, 12, 13, 14, 15]);
+    });
+
+    test(
+        'P9 (failed load) the load is tried again on the next connect, merges what was committed '
+        'meanwhile and writes it', () async {
+      final RecordingCursorStore store = RecordingCursorStore(
+        initial: const ImCursorSnapshot(convSeqs: <String, int>{'c1': 5, 'c2': 10}),
+        failLoad: true,
+      );
+      final Opened opened = await openClient(manualGateway(), store: store);
+      expect(opened.client.cursorsFrozen, isTrue);
+      opened.replyResume(listing(<Map<String, dynamic>>[]));
+      opened.push('c1', 6);
+      await pumpUntil(() => opened.delivered.length == 1);
+      await opened.client.commit('c1', 6);
+      await settle();
+      expect(store.writes, isEmpty);
+
+      store.failLoad = false;
+      await reconnect(opened);
+      expect(store.loads, 2, reason: 'one retry, before the new connection\'s conn.sync');
+      expect(opened.client.cursorsFrozen, isFalse);
+      expect(opened.on('conn.sync').first.body['convSeqs'], <String, dynamic>{'c1': 6, 'c2': 10},
+          reason: 'snapshot merged with the commit made meanwhile (max)');
+      expect(store.writes, isNotEmpty, reason: 'written once the snapshot has been read');
+      expect(store.writes.every((ImCursorSnapshot s) => s.convSeqs['c2'] == 10), isTrue,
+          reason: 'c2 never disappeared from the store');
+      expect(store.persisted.convSeqs, <String, int>{'c1': 6, 'c2': 10});
     });
   });
 

@@ -235,7 +235,9 @@ void main() {
       await settle();
       expect(opened.client.deliveredSeq('c1'), K);
 
-      await opened.client.sendRequest(ImSendMessageRequest.text('hi', conversationId: 'c1'));
+      // Through im.msg.send, the documented way to send: the server does not push our own message
+      // back to this connection, so its acknowledgement is the only record we get.
+      await opened.client.msg.send(ImSendMessageRequest.text('hi', conversationId: 'c1'));
 
       // Without reconnecting, one msg.sync for the two seqs below our own.
       await pumpUntil(() => opened.on('msg.sync').isNotEmpty);
@@ -268,12 +270,95 @@ void main() {
       opened.replyResume(listing(<Map<String, dynamic>>[]));
       await settle();
 
-      await opened.client.sendRequest(ImSendMessageRequest.text('hi', conversationId: 'fresh'));
+      await opened.client.msg.send(ImSendMessageRequest.text('hi', conversationId: 'fresh'));
       await pumpUntil(() => opened.client.deliveredSeq('fresh') == 7);
       expect(store.persisted.convSeqs['fresh'], 6,
           reason: 'adoption at seq − 1, written at once despite the debounce');
       expect(opened.client.committedSeq('fresh'), 6);
       expect(opened.on('msg.sync'), isEmpty, reason: 'first sight is not a gap');
+    });
+
+    test('K11 (sendRequest) the deprecated path records the acknowledgement through msg.send',
+        () async {
+      // sendRequest is msg.send now, not msg.send plus a second record of the same seq.
+      final FakeGateway gateway = manualGateway();
+      ackSendsWith(gateway, 'c1', K + 3);
+      final Opened opened = await openClient(
+        gateway,
+        store: RecordingCursorStore(
+            initial: const ImCursorSnapshot(convSeqs: <String, int>{'c1': K})),
+      );
+      opened.replyResume(listing(<Map<String, dynamic>>[]));
+      await settle();
+
+      await opened.client.sendRequest(ImSendMessageRequest.text('hi', conversationId: 'c1'));
+      await pumpUntil(() => opened.on('msg.sync').isNotEmpty);
+      opened.reply(opened.on('msg.sync').first, window('c1', K + 1, K + 2, maxSeq: K + 3));
+      await pumpUntil(() => opened.client.deliveredSeq('c1') == K + 3);
+      await settle(20);
+      expect(opened.seqs, <int>[K + 1, K + 2]);
+      expect(opened.on('msg.sync'), hasLength(1));
+    });
+
+    test(
+        'K11 (first sight, reconnect) a conversation started with msg.send is known on the next '
+        'conn.sync, and what others wrote meanwhile is repaired', () async {
+      // Empty store. Our send opens conversation `fresh` at seq 1; the server does not echo it to
+      // this connection. While the socket is down the other side writes 2 and 3. Unrecorded, the
+      // reconnect would list `fresh` as first sight, adopt maxSeq 3 and hand over nothing — 2 and
+      // 3 lost for good, within one process.
+      final FakeGateway gateway = manualGateway();
+      ackSendsWith(gateway, 'fresh', 1);
+      final RecordingCursorStore store = RecordingCursorStore();
+      final Opened opened = await openClient(gateway, store: store);
+      opened.replyResume(listing(<Map<String, dynamic>>[]));
+      await settle();
+
+      await opened.client.msg.send(ImSendMessageRequest.text('hi', conversationId: 'fresh'));
+      await pumpUntil(() => opened.client.deliveredSeq('fresh') == 1);
+      expect(store.persisted.convSeqs, <String, int>{'fresh': 0},
+          reason: 'first sight adopted at seq − 1 and written');
+
+      await reconnect(opened);
+      expect(opened.on('conn.sync').first.body['convSeqs'], <String, dynamic>{'fresh': 0});
+      opened.replyResume(listing(<Map<String, dynamic>>[
+        conversationView('fresh', maxSeq: 3, updatedAt: T),
+      ]));
+      await pumpUntil(() => opened.on('msg.sync').isNotEmpty, because: 'the hole was not repaired');
+      final FakeRequest repair = opened.on('msg.sync').first;
+      expect(repair.body['fromSeq'], 2, reason: 'from the mark: our own 1 is not handed back');
+      expect(repair.body['toSeq'], 3);
+      opened.reply(repair, window('fresh', 2, 3));
+      await pumpUntil(() => opened.delivered.length == 2);
+      expect(opened.seqs, <int>[2, 3]);
+      expect(opened.client.committedSeq('fresh'), 0, reason: 'nothing adopted over them');
+    });
+
+    test(
+        'K11 (first sight, cold start) a conversation started with msg.send is replayed from its '
+        'adoption on the next process', () async {
+      final FakeGateway first = manualGateway();
+      ackSendsWith(first, 'fresh', 1);
+      final RecordingCursorStore store = RecordingCursorStore();
+      final Opened a = await openClient(first, store: store);
+      a.replyResume(listing(<Map<String, dynamic>>[]));
+      await settle();
+      await a.client.msg.send(ImSendMessageRequest.text('hi', conversationId: 'fresh'));
+      await pumpUntil(() => a.client.deliveredSeq('fresh') == 1);
+      // The process dies here: no disconnect, no further write.
+
+      final Opened b = await openClient(manualGateway(), store: store);
+      expect(b.on('conn.sync').first.body['convSeqs'], <String, dynamic>{'fresh': 0});
+      b.replyResume(listing(<Map<String, dynamic>>[
+        conversationView('fresh', maxSeq: 3, updatedAt: T),
+      ]));
+      await pumpUntil(() => b.on('msg.sync').isNotEmpty, because: 'fresh was adopted at maxSeq');
+      final FakeRequest repair = b.on('msg.sync').first;
+      expect(repair.body['fromSeq'], 1, reason: 'a cold start replays from committedSeq');
+      expect(repair.body['toSeq'], 3);
+      b.reply(repair, window('fresh', 1, 3));
+      await pumpUntil(() => b.delivered.length == 3);
+      expect(b.seqs, <int>[1, 2, 3]);
     });
   });
 

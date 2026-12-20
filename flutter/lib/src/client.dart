@@ -49,7 +49,7 @@ class ImClient {
           onWarning: options.logger,
         ) {
     conn = ImConnApi(_connection);
-    msg = ImMsgApi(_connection);
+    msg = ImMsgApi(_connection, onSent: _rememberOwnSend);
     conv = ImConvApi(_connection);
     user = ImUserApi(_connection);
     friend = ImFriendApi(_connection);
@@ -196,6 +196,11 @@ class ImClient {
 
   StreamSubscription<ImConnectionState>? _states;
   Future<void>? _loading;
+  bool _loadInFlight = false;
+
+  /// The connection ([_connectionEpoch]) the latest load attempt was made for. A failed load is
+  /// retried once per connection, not twice for the one [connect] has just loaded for.
+  int _loadAttemptEpoch = -1;
   bool _closed = false;
 
   /// Bumped every time the connection opens. A repair retry belongs to the connection it failed on
@@ -324,7 +329,10 @@ class ImClient {
 
   /// Loads the cursor store, then opens the socket. Idempotent.
   Future<void> connect() async {
-    await _loadCursors();
+    // A load is made for the connection about to open — or for this one, if it is already open.
+    await _loadCursors(_connection.state == ImConnectionState.open
+        ? _connectionEpoch
+        : _connectionEpoch + 1);
     _cursors.resumeWriteRetries();
     await _connection.connect();
   }
@@ -437,12 +445,15 @@ class ImClient {
   /// The cursors as they stand, for a diagnostics screen or an export.
   ImCursorSnapshot get cursors => _cursors.snapshot;
 
-  /// True when [ImOptions.cursorStore] failed to load and every cursor is frozen for this session.
+  /// True when [ImOptions.cursorStore] failed to load and every cursor is frozen, until a later
+  /// load — tried again on every connect — succeeds.
   ///
-  /// The SDK will not adopt and will not advance anything while this is true, because a failed
-  /// load and a fresh install are indistinguishable to the adoption branch and adopting on a failed
-  /// load destroys history sitting intact in the application's own database. Re-derive your
-  /// cursors with [commit] — it is monotonic precisely so you can — or accept a re-download.
+  /// The SDK will not adopt, advance anything by itself, or write the store while this is true,
+  /// because a failed load and a fresh install are indistinguishable to the adoption branch
+  /// (adopting destroys history sitting intact in the application's own database), and a write
+  /// would replace every stored position with the few this session has seen. Re-derive your
+  /// cursors with [commit] — it is monotonic precisely so you can; it is kept in memory and
+  /// written once the store loads — or accept a re-download.
   bool get cursorsFrozen => _cursors.loadFailed;
 
   /// True when the store held cursors for a different `(host, appId, userId)` and the SDK discarded
@@ -561,19 +572,17 @@ class ImClient {
   @Deprecated('Use im.conv.unreadTotal(). Removed in 2.0.')
   Future<int> totalUnread() => conv.unreadTotal();
 
-  /// `msg.send`, remembering the seq we just wrote so our own message is not treated as a gap.
+  /// Exactly `im.msg.send`, which records the acknowledgement of your own send (CONTRACT §5.5).
   ///
   /// Public because the deprecated `send` and `sendText` both need it and neither may call a
-  /// deprecated member. Prefer `im.msg.send`, which is the same call without the bookkeeping —
-  /// the echo of your own message arrives on [messages] either way.
+  /// deprecated member. Prefer `im.msg.send`. Your own message does **not** come back on
+  /// [messages] on the connection that sent it — the server excludes it — so the acknowledgement is
+  /// where the client records it, once, inside `msg.send`.
   Future<ImSendResult> sendRequest(
     ImSendMessageRequest request, [
     ImCancelToken? cancel,
-  ]) async {
-    final ImSendResult result = await msg.send(request, cancel);
-    _rememberOwnSend(result);
-    return result;
-  }
+  ]) =>
+      msg.send(request, cancel);
 
   /// Escape hatch for any endpoint the typed surface does not cover yet — the difference between
   /// "wait for the next SDK release" and "ship on Friday".
@@ -596,19 +605,36 @@ class ImClient {
 
   /// Reads the cursor store exactly once, before the first connect.
   ///
-  /// A failure here is surfaced on [errors] and freezes every cursor for the session (§5.8). It
-  /// does **not** stop the connect: live delivery still works, and refusing to connect would turn
-  /// a recoverable storage problem into a dead app.
-  Future<void> _loadCursors() {
-    return _loading ??= _cursors.load().catchError((Object error) {
+  /// A failure here is surfaced on [errors] and freezes every cursor (§5.8): nothing is adopted,
+  /// advanced by the SDK, or **written to the store** until a load succeeds. It does **not** stop
+  /// the connect: live delivery still works, and refusing to connect would turn a recoverable
+  /// storage problem into a dead app.
+  ///
+  /// A failed load is tried again once per connection ([epoch]) — on the next [connect] and on
+  /// every reconnect — before that connection's `conn.sync`. When one succeeds, the snapshot is
+  /// merged with what the application committed meanwhile (`max`) and written at once.
+  ///
+  /// 加载失败：本连接内不采纳、不自行推进、不写存储；每次连接（含自动重连）在 conn.sync 之前重试一次，
+  /// 成功后与期间的 commit 取 max 合并再落盘。
+  Future<void> _loadCursors(int epoch) {
+    final Future<void>? loading = _loading;
+    if (loading != null &&
+        (_loadInFlight || !_cursors.loadFailed || _loadAttemptEpoch >= epoch)) {
+      return loading;
+    }
+    _loadAttemptEpoch = epoch;
+    _loadInFlight = true;
+    return _loading = _cursors.load().catchError((Object error) {
       _raise(ImException(
         ImErrorCode.serviceUnavailable,
-        'the cursor store failed to load ($error). No cursor will be adopted or advanced this '
-        'session, because a failed load is indistinguishable from a fresh install and adopting '
-        'here would discard history you still hold. Re-derive cursors with commit(), or accept a '
-        're-download.',
+        'the cursor store failed to load ($error). Until it loads no cursor will be adopted, '
+        'advanced or written, because a failed load is indistinguishable from a fresh install: '
+        'adopting would discard history you still hold, and writing would replace every stored '
+        'position with the few this session has seen. The load is tried again on the next '
+        'connect. Re-derive cursors with commit() — kept in memory, written once the store '
+        'loads — or accept a re-download.',
       ));
-    });
+    }).whenComplete(() => _loadInFlight = false);
   }
 
   Future<void> _onConnected() async {
@@ -623,6 +649,11 @@ class ImClient {
     // path that must not wait for anything.
     // 三件里最不紧急，也同样不在补洞前面 await：答不出日志请求的设备仍然是能聊天的设备。
     unawaited(_deviceLogs.check());
+
+    // A store that failed to load is tried again before this connection's conn.sync (once per
+    // connection; the first connect has just tried). Not awaited when it has loaded: a resolved
+    // `_loading` would still cost the resume a turn.
+    if (_cursors.loadFailed) await _loadCursors(_connectionEpoch);
 
     await _resume();
   }
@@ -789,8 +820,16 @@ class ImClient {
     if (await _advanceTo(message.conversationId, message.seq)) _emit(message);
   }
 
-  /// Our own send's acknowledgement moves `deliveredSeq`, so the server's echo of it is recognised
-  /// as a duplicate. It does **not** commit: only the application knows when it has stored it.
+  /// Our own send's acknowledgement moves `deliveredSeq`. It does **not** commit: only the
+  /// application knows when it has stored it.
+  ///
+  /// Wired into `msg.send` itself ([ImMsgApi]'s `onSent`), so every way of sending — `im.msg.send`,
+  /// [sendRequest], the deprecated `send` / `sendText` — records it exactly once. It is the only
+  /// record this connection gets: `MessageSender` excludes the sending connection from the fan-out,
+  /// so there is no echo to fall back on. Without it a send into a new conversation followed by a
+  /// reconnect lists that conversation as first sight, adopts its `maxSeq`, and what others wrote
+  /// in between is lost for good. `msg.forward` and `msg.streamComplete` need nothing here: the
+  /// server sends those without an origin connection, so they arrive on this one as pushes.
   ///
   /// It goes through the conversation's lane and [_advanceTo], exactly like a pushed message
   /// (CONTRACT §5.5): an acknowledgement above `deliveredSeq + 1` means other people's messages

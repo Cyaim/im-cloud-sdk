@@ -106,18 +106,25 @@ class ImCursors {
   Timer? _debounceTimer;
   Future<void> _writing = Future<void>.value();
 
-  /// True when [load] threw.
+  /// True when the last [load] threw, until a later one succeeds.
   ///
-  /// The SDK then refuses to move a cursor **by itself** for the rest of the session: [adopt] and
-  /// [setConversationCursor] become no-ops. §5.8 — a failed load and a fresh install are
-  /// indistinguishable to the adoption branch, and adopting on a failed load discards history that
-  /// is sitting intact in the application's own database.
+  /// The SDK then refuses to move a cursor **by itself**: [adopt] and [setConversationCursor]
+  /// become no-ops. §5.8 — a failed load and a fresh install are indistinguishable to the adoption
+  /// branch, and adopting on a failed load discards history that is sitting intact in the
+  /// application's own database.
   ///
-  /// [commit] keeps working, and that is deliberate: re-deriving cursors from the application's own
-  /// message store is the sanctioned recovery, and the reason [commit] is monotonic in the first
-  /// place. Blocking it would leave the application no way out.
+  /// **Nothing is written to the store** either ([flush] and the write retry both stop here), as
+  /// in TypeScript. The store is read and written whole, and memory holds only what this session
+  /// touched: a write now would replace every other conversation's stored position, and the next
+  /// cold start would adopt those conversations at a newer `maxSeq` and lose what lies between —
+  /// the very thing §5.2(4) "nothing is written before the snapshot has been read" forbids.
   ///
-  /// 加载失败后 SDK 不再自行推进游标；应用仍可用 commit() 从自己的库里重建，这是既定的补救路径。
+  /// [commit] and [skipTo] keep working **in memory**: re-deriving cursors from the application's
+  /// own store is the sanctioned recovery, and this session's repairs follow it. A later [load]
+  /// that succeeds merges them with the snapshot (`max`) and writes the result at once.
+  ///
+  /// 加载失败：SDK 不自行推进游标，也不写存储（整份写会抹掉存储里其它会话的位置）；commit / skipTo 只改内存，
+  /// 之后某次 load 成功时与快照取 max 合并并立即落盘。
   bool get loadFailed => _loadFailed;
 
   /// True once [load] has completed, successfully or not.
@@ -195,10 +202,11 @@ class ImCursors {
   bool knows(String conversationId) =>
       _committed.containsKey(conversationId) || _received.containsKey(conversationId);
 
-  /// Reads the store exactly once. Rethrows whatever the store threw, after marking the session
-  /// frozen, so the caller can surface it to the application.
+  /// Reads the store — once, or again after a load that failed. Rethrows whatever the store
+  /// threw, after marking the cursors frozen ([loadFailed]), so the caller can surface it to the
+  /// application. The caller does not run two at once.
   Future<void> load() async {
-    if (_loaded) return;
+    if (_loaded && !_loadFailed) return;
     _loaded = true;
 
     if (store is ImInMemoryCursorStore) {
@@ -221,6 +229,7 @@ class ImCursors {
       final String? stamped = loaded.scope;
       if (stamped != null && stamped != scope.key) {
         _foreignScopeRejected = true;
+        _loadFailed = false;
         _warn(
           'the cursor store holds cursors for "$stamped" but this session is "${scope.key}"; '
           "starting clean rather than replaying another account's position. Key the store per "
@@ -240,7 +249,12 @@ class ImCursors {
         _committed[entry.key] = committed > seq ? committed : seq;
         _delivered[entry.key] = delivered > seq ? delivered : seq;
       }
-      _conversationCursor = loaded.conversationCursor;
+      if (loaded.conversationCursor > _conversationCursor) {
+        _conversationCursor = loaded.conversationCursor;
+      }
+      // After a failed load: the snapshot has now been read, so what this session committed in
+      // memory meanwhile is merged and may be written.
+      _loadFailed = false;
       _settleLoad();
     } catch (_) {
       _loadFailed = true;
@@ -249,8 +263,9 @@ class ImCursors {
     }
   }
 
-  /// Load is over: whatever changed before it (a commit before the first connect) is now merged
-  /// with the snapshot, and is written at once.
+  /// Load is over: whatever changed before it (a commit before the first connect, or while an
+  /// earlier load had failed) is now merged with the snapshot, and is written at once. After a
+  /// failed load [flush] writes nothing.
   void _settleLoad() {
     _loadSettled = true;
     if (_dirty) unawaited(flush());
@@ -450,9 +465,10 @@ class ImCursors {
   Future<void> flush() {
     _debounceTimer?.cancel();
     _debounceTimer = null;
-    // Before the store has been read, memory holds only what changed since construction; writing
-    // that would erase every other stored entry. It stays dirty and [load] writes it once merged.
-    if (!_dirty || !_loadSettled) return _writing;
+    // Before the store has been read — or after a read that failed — memory holds only what changed
+    // in this session; writing that would erase every other stored entry. It stays dirty and a
+    // [load] that succeeds writes it once merged (CONTRACT §5.2(4); TypeScript's `failed`).
+    if (!_dirty || !_loadSettled || _loadFailed) return _writing;
 
     _dirty = false;
     final ImCursorSnapshot pending = snapshot;
@@ -518,7 +534,7 @@ class ImCursors {
   /// doubling per failure, capped at 30 s. Shares the debounce timer — a pending one already
   /// covers it.
   void _scheduleWriteRetry() {
-    if (_writeRetriesStopped || _debounceTimer != null) return;
+    if (_loadFailed || _writeRetriesStopped || _debounceTimer != null) return;
     final Duration base = _debounce > Duration.zero ? _debounce : _writeRetryFloor;
     final int doublings = _failedWrites - 1 > 16 ? 16 : _failedWrites - 1;
     final int micros = base.inMicroseconds * (1 << doublings);
@@ -533,6 +549,8 @@ class ImCursors {
 
   Future<void> _scheduleSave() {
     _dirty = true;
+    // Kept in memory, written by the load that succeeds (see [loadFailed]); no timer to arm.
+    if (_loadFailed) return Future<void>.value();
 
     // A floor of zero is legal and means "write through": Timer(Duration.zero) still defers to the
     // next event-loop turn, which is what coalesces a burst of commits from one delivered page.

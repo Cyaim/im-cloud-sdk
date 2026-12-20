@@ -298,7 +298,8 @@ class RecordingCursorStore implements ImCursorStore {
   }) : _snapshot = initial ?? ImCursorSnapshot.empty;
 
   /// Makes [load] throw, which must freeze every cursor rather than look like a fresh install.
-  final bool failLoad;
+  /// Settable, so a store can fail once and then load (a transient read error).
+  bool failLoad;
 
   /// When it answers true for a snapshot, that [save] throws and nothing is stored or recorded.
   bool Function(ImCursorSnapshot snapshot)? failSave;

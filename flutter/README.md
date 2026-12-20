@@ -132,9 +132,12 @@ void didChangeAppLifecycleState(AppLifecycleState state) {
 ```
 
 If `load()` throws, the SDK does **not** treat it as a fresh install: it raises on `im.errors`,
-refuses to adopt, and freezes every cursor for the session (`im.cursorsFrozen`). A failed load and
-a fresh install are indistinguishable to the adoption branch, and adopting on a failed load
-destroys history that is sitting intact in your own database.
+refuses to adopt, freezes every cursor (`im.cursorsFrozen`) and **writes nothing to the store**. A
+failed load and a fresh install are indistinguishable to the adoption branch, and adopting on a
+failed load destroys history that is sitting intact in your own database; a write would replace
+every stored position with the few this session has seen. `commit` still works, in memory. The
+load is tried again on the next connect (and every reconnect); once it succeeds, what you committed
+meanwhile is merged with the snapshot and written.
 
 On the **web** there is no filesystem, so `ImCursorStore.file` throws. Implement `ImCursorStore`
 over `localStorage` or IndexedDB — it is two methods — or pass `ImCursorStore.inMemory()` and
@@ -719,7 +722,7 @@ dart pub get
 dart test
 ```
 
-277 cases, no Flutter toolchain required — the suite runs under the plain Dart SDK, which is worth
+282 cases, no Flutter toolchain required — the suite runs under the plain Dart SDK, which is worth
 preserving. It drives a fake socket, because every behaviour worth testing here is defined by what
 happens when a socket dies and a real one cannot be made to die on cue. The 26 conformance cases
 from `sdk/CONTRACT.md` §10 are named and numbered in `test/cursor_test.dart`, `test/push_test.dart`,

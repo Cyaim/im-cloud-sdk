@@ -22,9 +22,19 @@ review round that land in TypeScript after it (P9, P10).
 - **B — live first sight is an adoption at `seq − 1`,** for a pushed message and for the
   acknowledgement of your own send, written to the store before the message is handed over. The
   live gap check is "the conversation is known", not "`deliveredSeq > 0`".
-- **Own sends repair first.** `sendRequest`'s acknowledgement goes through the conversation's lane:
-  above a hole it repairs the hole and hands it over before `deliveredSeq` moves (K11). The send
-  itself does not wait for that.
+- **Own sends are recorded by `im.msg.send` itself, and repair first.** The server does not push
+  your own message back to the connection that sent it, so the acknowledgement is the only record:
+  `im.msg.send` (and `sendRequest`, now the same call) takes it through the conversation's lane —
+  first sight adopted at `seq − 1`, and above a hole it repairs the hole and hands it over before
+  `deliveredSeq` moves (K11). The send itself does not wait for that. Until now only `sendRequest`
+  recorded it, so a conversation started with `im.msg.send` was taken as first sight on the next
+  reconnect and what others wrote in between was lost.
+- **Nothing is written to the cursor store while it has failed to load** (§5.2(4)), as in
+  TypeScript: `commit` and a skipped range move the cursors in memory only. A write then held only
+  what this session had touched and replaced every other conversation's stored position, which the
+  next cold start adopted at a newer `maxSeq`. The load is tried again on the next connect and on
+  every reconnect; when it succeeds the snapshot is merged with what was committed meanwhile
+  (`max`) and written at once.
 - **C — a run moves `conversationCursor` only when every repair it started settled.** A repair
   settles when answered in full, declined as oversized, or refused with a terminal code (handled
   exactly as oversized). `1100`–`1102`, `1201`, `2101`, `2102` are held: not settled, not retried on
@@ -47,7 +57,9 @@ review round that land in TypeScript after it (P9, P10).
   `test/repair_outcomes_test.dart` (K5, K6, K8, K10, P1–P10, the retry schedule and ceiling, ten
   probes), driven by a `Zone`-based virtual clock in `test/support.dart`. Thirteen earlier cases
   were rewritten to the new contract, eleven with changed assertions; case 7 is now
-  `deliveredResetsToBaselineOnReconnect`. Suite: 277 cases (was 237).
+  `deliveredResetsToBaselineOnReconnect`. K11 and P2 now send through `im.msg.send`; five more
+  cases cover `sendRequest`, a conversation started with `im.msg.send` across a reconnect and a cold
+  start, and a store that failed to load. Suite: 282 cases (was 237).
 
 ### Added (2026-10-29, single-chat ids)
 

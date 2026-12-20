@@ -123,16 +123,34 @@ final class ImConnApi extends _Namespace {
 
 /// `msg.*` — sending, reading and operating on messages.
 final class ImMsgApi extends _Namespace {
-  const ImMsgApi(super.requester);
+  /// [onSent] is how [ImClient] records the acknowledgement of its own send (CONTRACT §5.5). An
+  /// instance built without it sends exactly the same and moves no cursor.
+  const ImMsgApi(super.requester, {void Function(ImSendResult result)? onSent}) : _onSent = onSent;
+
+  final void Function(ImSendResult result)? _onSent;
 
   /// `msg.send`. Idempotent on [ImSendMessageRequest.clientMsgId].
-  Future<ImSendResult> send(ImSendMessageRequest request, [ImCancelToken? cancel]) =>
-      decodeOne('msg.send', request.toJson(), cancel, ImSendResult.fromJson);
+  ///
+  /// On `ImClient.msg` the acknowledgement is also the client's only record of this message: the
+  /// server delivers it to your other devices but **not back to the connection that sent it**
+  /// (`MessageSender`: the origin connection is excluded). So the client takes its seq here, through
+  /// the conversation's lane, as it would a pushed message — a first sight is adopted at `seq − 1`,
+  /// and an acknowledgement above a hole repairs the hole first (§5.5, K11). The call does not wait
+  /// for that.
+  ///
+  /// 服务端不把消息回显给发送它的那条连接，所以回执是客户端记下自己这条的唯一机会：首见按 seq−1 采纳，跳号先补洞（send 不等）。
+  Future<ImSendResult> send(ImSendMessageRequest request, [ImCancelToken? cancel]) async {
+    final ImSendResult result =
+        await decodeOne('msg.send', request.toJson(), cancel, ImSendResult.fromJson);
+    _onSent?.call(result);
+    return result;
+  }
 
   /// `msg.sync`. One page of a contiguous seq range.
   ///
   /// Note this does **not** deliver through [ImClient.messages] and does not move a cursor: the
-  /// typed surface never mutates sequence state, only the SDK's own repair path does. Loop on
+  /// typed surface never mutates sequence state — only the SDK's own repair path does, and the
+  /// acknowledgement of [send] (the one message the server does not push back to you). Loop on
   /// [ImSyncMessagesResult.hasMore], never on `messages.length`.
   Future<ImSyncMessagesResult> sync(ImSyncMessagesRequest request, [ImCancelToken? cancel]) =>
       decodeOne('msg.sync', request.toJson(), cancel, ImSyncMessagesResult.fromJson);
