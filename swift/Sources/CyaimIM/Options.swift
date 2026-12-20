@@ -146,7 +146,7 @@ public struct ImClientOptions: Sendable {
         backoff: FullJitterBackoff = .default,
         maxAutoRepairSeq: Int64 = 500,
         cursorFlushInterval: Duration = .milliseconds(1000),
-        maxRepairPages: Int = 16,
+        maxRepairPages: Int = 64,
         maxResumePages: Int = 100,
         warningHandler: (@Sendable (String) -> Void)? = nil,
         tokenProvider: (@Sendable () async -> String?)? = nil,

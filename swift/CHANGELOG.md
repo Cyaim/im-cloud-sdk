@@ -51,8 +51,27 @@ of it. Behaviour visible to integrators:
   **`.cursorStoreSaveFailed(_:)`** (it used to be one warning line and left for the next unrelated
   write). Nothing is written before the store has been loaded (P9), and nothing is retried after
   `disconnect()` (P10).
+- **Source-incompatible for an exhaustive `switch` without `default`:** the two new
+  `ImSessionEvent` cases above (`.gapRepairStillFailing`, `.cursorStoreSaveFailed`) make a `switch`
+  over `ImSessionEvent` that lists every earlier case and has no `default:` fail to compile ("switch
+  must be exhaustive"). The package is distributed as source without library evolution, so
+  `@unknown default` does not help code already written that way — add a `default:` (the README
+  example now has one). Accepted because 0.9.0 is unreleased; later cases will be added the same way.
+- Cursor store writes are **serialised**: each write waits for the one before it and takes its
+  snapshot when it runs. Before, an adoption flush, a write retry or the write on `disconnect()`
+  could start a second `save` while one was still out (the actor is free while `save` is awaited),
+  and the older snapshot could land last — removing the adoption entry with nothing marking it for a
+  rewrite. A custom `ImCursorStore` now never sees two `save` calls overlap. Same semantics as the
+  TypeScript write chain.
+- A repair that `disconnect()` / `logout()` cuts short (its request cancelled) no longer arms a
+  retry timer after the retries were dropped.
+- `ImClientOptions.maxRepairPages` defaults to **64** (was 16), as in TypeScript and Dart: since a
+  hidden page now advances by what it read, a legitimate sparse repair can take more pages.
 - Tests: `DeliveryRulesTests` (K1–K4, K7, K9, K11 ×2, five probes), `RepairOutcomesTests` (K5, K6,
-  K8, K10, the retry schedule, eleven probes, P1–P10, the ceiling report). Old assertions changed with
+  K8, K10, the retry schedule, twelve probes, P1–P10, the ceiling report, overlapping cursor writes
+  landing in order on a store whose `save` is held at a gate; K4 asserts on that gated store that
+  nothing is handed over while the adoption write is out, and P10 that the disconnected client writes
+  nothing during a full second past its retry interval). Old assertions changed with
   the contract: `deliveredResetsToCommittedOnReconnect` → `deliveredResetsToBaselineOnReconnect`
   (§10 case 7); a commit above the established position is held; a committed conversation resets to
   the mark; the skipped-to resume starts at 501; an adoption at 0 repairs 1 live; the all-hidden page

@@ -325,3 +325,133 @@ final class Recorder<Element: Sendable>: @unchecked Sendable {
         return storage
     }
 }
+
+/// A cursor store whose `save` is really asynchronous: a save the test picked is held at a gate until
+/// the test opens it, so two saves can be out at once and land in either order — which the two stores
+/// above, whose saves return synchronously, can never show. It records what was asked for, what
+/// landed (in landing order) and the most saves ever in flight together, and loads what landed last.
+///
+/// 真异步的游标存储：选中的那次 save 卡在闸门上，直到用例放闸；记下发起顺序、落地顺序与同时在途的最大次数。
+final class GatedCursorStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshot: ImCursorSnapshot
+    private var started: [ImCursorSnapshot] = []
+    private var landed: [ImCursorSnapshot] = []
+    private var inFlight = 0
+    private var mostInFlight = 0
+    private var holdWhen: (@Sendable (ImCursorSnapshot) -> Bool)?
+    private var gateOpen = false
+    private var parked: [CheckedContinuation<Void, Never>] = []
+
+    init(_ initial: ImCursorSnapshot = .empty) {
+        self.snapshot = initial
+    }
+
+    var store: ImCursorStore {
+        ImCursorStore(
+            load: { [self] in read() },
+            save: { [self] value in
+                if begin(value) {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        park(continuation)
+                    }
+                }
+                finish(value)
+            }
+        )
+    }
+
+    /// The next save for which `predicate` holds waits at the gate until ``release()``.
+    func holdOnce(when predicate: @escaping @Sendable (ImCursorSnapshot) -> Bool) {
+        lock.lock()
+        holdWhen = predicate
+        gateOpen = false
+        lock.unlock()
+    }
+
+    /// Opens the gate: the held save (and any that arrive at it later) carries on.
+    func release() {
+        lock.lock()
+        gateOpen = true
+        let waiting = parked
+        parked.removeAll()
+        lock.unlock()
+
+        for continuation in waiting {
+            continuation.resume()
+        }
+    }
+
+    /// A save is waiting at the gate.
+    var isHolding: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !parked.isEmpty
+    }
+
+    /// Every snapshot the SDK asked to save, in the order the saves were called.
+    var startedSnapshots: [ImCursorSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return started
+    }
+
+    /// Every snapshot that reached the store, in the order they landed.
+    var savedSnapshots: [ImCursorSnapshot] {
+        lock.lock()
+        defer { lock.unlock() }
+        return landed
+    }
+
+    var current: ImCursorSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot
+    }
+
+    /// The most saves that were ever in flight at the same time.
+    var mostConcurrentSaves: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return mostInFlight
+    }
+
+    private func read() -> ImCursorSnapshot {
+        lock.lock()
+        defer { lock.unlock() }
+        return snapshot
+    }
+
+    /// Records the call; true when this save is the one to hold.
+    private func begin(_ value: ImCursorSnapshot) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        started.append(value)
+        inFlight += 1
+        mostInFlight = max(mostInFlight, inFlight)
+        if let predicate = holdWhen, predicate(value) {
+            holdWhen = nil
+            return true
+        }
+        return false
+    }
+
+    private func park(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.lock()
+        if gateOpen {
+            lock.unlock()
+            continuation.resume()
+            return
+        }
+        parked.append(continuation)
+        lock.unlock()
+    }
+
+    private func finish(_ value: ImCursorSnapshot) {
+        lock.lock()
+        snapshot = value
+        landed.append(value)
+        inFlight -= 1
+        lock.unlock()
+    }
+}

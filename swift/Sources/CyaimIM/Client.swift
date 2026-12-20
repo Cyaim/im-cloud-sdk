@@ -128,6 +128,14 @@ public actor ImClient {
 
     private var saveIsPending = false
     private var flushTask: Task<Void, Never>?
+
+    /// The tail of the cursor-write chain. Every write waits for the one before it and takes its
+    /// snapshot only when it runs, so two writes can never be in flight together and an older
+    /// snapshot can never land after a newer one (see ``flushCursors()``).
+    ///
+    /// 游标写的串行链尾：每次写先等前一次写完、执行时才取快照，旧快照永远不会后落地。
+    private var cursorWrites: Task<Void, Never>?
+
     private var warnedAboutVolatileStore = false
 
     /// True once ``loadCursorsIfNeeded()`` has finished — succeeded, failed, or refused a foreign
@@ -145,6 +153,11 @@ public actor ImClient {
     /// gone must not write its old snapshot over what a newer client on the same store wrote, or back
     /// into a store the application cleared on logout (P10).
     private var cursorWritesStopped = false
+
+    /// Set by ``disconnect()``: from then on no repair retry is armed. A repair the disconnect cut
+    /// short (its lane task cancelled) fails with a `CancellationError`, which reads as "retry" — and
+    /// may do so while the socket still looks open, after the retries were already dropped.
+    private var repairRetriesStopped = false
 
     /// Commits the application asked for that are above the mark, held until it reaches them
     /// (CONTRACT §5.2(4), rule E). Memory only.
@@ -526,7 +539,9 @@ public actor ImClient {
         isStarted = false
 
         // The socket the pending repair retries were for is going away; the next run of a new client
-        // takes over (CONTRACT §5.10).
+        // takes over (CONTRACT §5.10). Stopped first: a repair cut short by the pump cancellation
+        // above fails as "retry" and must not arm a timer after this drop.
+        repairRetriesStopped = true
         dropRepairRetries()
 
         // One last write, tried once and reported as usual if it fails — but never retried on a timer
@@ -859,7 +874,28 @@ public actor ImClient {
     ///
     /// Nothing is written before the store has been loaded (P9) — the change stays pending and
     /// ``connect()`` writes it right after the load has merged it with the snapshot.
+    ///
+    /// Writes are serialised through one chain (``cursorWrites``), and each takes its snapshot when it
+    /// runs, not when it was asked for. ``ImCursorStore/save(_:)`` is a non-isolated `async` call, so
+    /// the actor is free while it is out: without the chain an adoption flush, a write retry or the
+    /// write on ``disconnect()`` could start a second save beside the first, and the older snapshot
+    /// could land last — taking the adoption entry off the store with nothing marking it for a
+    /// rewrite, so the next cold start adopts past whatever arrived offline. With it, a caller returns
+    /// only once a snapshot at least as new as its own change has landed (or failed and is pending).
+    ///
+    /// 写串成一条链、执行时才取快照：调用方返回时，落地的最后一份快照一定包含它的改动（或已失败待重写）。
     private func flushCursors() async {
+        let previous = cursorWrites
+        let write = Task { [weak self] in
+            if let previous { await previous.value }
+            await self?.writeCursorsNow()
+        }
+        cursorWrites = write
+        await write.value
+    }
+
+    /// One link of the chain: the actual write, with the snapshot taken now.
+    private func writeCursorsNow() async {
         guard cursorsUsable, cursorsLoadFinished, saveIsPending else { return }
         saveIsPending = false
 
@@ -1565,6 +1601,8 @@ public actor ImClient {
         // A repair that failed because its socket went away belongs to that socket. The next run takes
         // over; a retry armed now would fire on a connection that never saw the failure.
         guard await isOpen(epoch: epoch) else { return }
+        // Read after the hop: ``disconnect()`` may have run while this was suspended.
+        guard !repairRetriesStopped else { return }
 
         if var existing = repairRetries[conversationId], existing.epoch == epoch {
             existing.toSeq = max(existing.toSeq, toSeq)

@@ -598,6 +598,34 @@ struct RepairOutcomeProbeTests {
         }
     }
 
+    @Test("D: disconnect() and logout() with a repair still in flight leave no retry timer behind")
+    func leavingDuringARepairArmsNoRetry() async throws {
+        // The lane task is cancelled first, so the unanswered msg.sync fails with CancellationError —
+        // "retry" — possibly while the socket still reads open and after the retries were dropped.
+        // 断开时还在途的补洞被取消，按「重试」分类；不许在撤销之后再登记一个定时器。
+        for leave in ["disconnect", "logout"] {
+            let timers = ManualRepairTimers()
+            let rig = DeliveryRig()
+            let client = ImClient(options: rig.options(
+                cursorStore: RecordingCursorStore(convSeqs: ["c1": 3]).store,
+                timers: timers
+            ))
+            let socket = try await rig.open(client)
+
+            socket.pushMessages("c1", [8])
+            let inFlight = try await socket.request("msg.sync", 0)
+            #expect(inFlight["fromSeq"]?.intValue == 4)
+
+            if leave == "disconnect" {
+                await client.disconnect()
+            } else {
+                await client.logout()
+            }
+            await settle()
+            #expect(timers.pending == 0, "\(leave): no retry armed by the repair it cut short")
+        }
+    }
+
     @Test("D on the real clock: the default timer retries after about a second")
     func defaultClockRetriesAfterASecond() async throws {
         let store = RecordingCursorStore(convSeqs: ["c1": 3])
@@ -940,7 +968,8 @@ struct DeliveryProbeConformanceTests {
 
         // Client A: adopts c1 at 300, takes 301, commits it — and its last write fails. Its debounce
         // (and so the first write retry it would arm) is 300 ms: long enough that the commit is still
-        // pending when it disconnects, and that a retry, if one were armed, would land after B wrote.
+        // pending when it disconnects, and short enough that a retry, if one were armed, falls well
+        // inside the 1 s watched below.
         let rigA = DeliveryRig()
         let a = ImClient(options: rigA.options(cursorStore: store.store, cursorFlushInterval: .milliseconds(300)))
         let messagesA = Collector(a.messages())
@@ -957,6 +986,18 @@ struct DeliveryProbeConformanceTests {
             eventsA.items.contains { if case .cursorStoreSaveFailed = $0 { return true }; return false }
         }
 
+        // Directly: A writes nothing after disconnect(), however long it is given — not "B's entry
+        // survived", which a slow B would also pass while A was still retrying. The write retry sleeps
+        // on the real clock (as in TypeScript; the manual clock drives repair retries only), so "past
+        // A's retry interval" is real time: 1 s against a first retry due 300 ms after the failure. A is
+        // kept alive across the wait — its retry timer holds it weakly, and a released A would pass for
+        // one that stopped retrying.
+        let writesAtDisconnect = store.savedSnapshots.count
+        try? await Task.sleep(for: .seconds(1))
+        #expect(store.savedSnapshots.count == writesAtDisconnect, "A wrote nothing after disconnect()")
+        #expect(store.failedSaves == 1, "and no further failed attempt")
+        #expect(store.current.convSeqs["c1"] == 300, "A's failed snapshot never landed")
+
         // Client B on the same store: first sight of c9, adopted at 99.
         let rigB = DeliveryRig()
         let b = ImClient(options: rigB.options(cursorStore: store.store))
@@ -972,7 +1013,46 @@ struct DeliveryProbeConformanceTests {
         #expect(store.savedSnapshots.dropFirst(writesAfterB - 1).allSatisfy { $0.convSeqs["c9"] == 99 }, "no stale write from A")
         #expect(store.current.convSeqs["c9"] == 99)
 
+        withExtendedLifetime(a) {}
         await b.disconnect()
+    }
+
+    @Test("cursor writes are serialised: an older snapshot never lands after a newer one (S4 review R1)")
+    func overlappingCursorWritesLandInOrder() async throws {
+        // A save that is really asynchronous, and the commit's write held at its gate. While that write
+        // is out, c9 is seen live for the first time. Its adoption write must queue behind the held one
+        // and take its snapshot when it runs — not go out beside it. Side by side, the adoption's
+        // {c1, c9} landed first and the held {c1} landed over it: the store lost c9's entry with nothing
+        // marking it for a rewrite, and a cold start would adopt past whatever arrived offline.
+        let store = GatedCursorStore()
+        let rig = DeliveryRig()
+        let client = ImClient(options: rig.options(cursorStore: store.store, cursorFlushInterval: .zero))
+        let messages = Collector(client.messages())
+        let socket = try await rig.open(client)
+
+        store.holdOnce { $0.convSeqs["c1"] == 5 && $0.convSeqs["c9"] == nil }
+        await client.commit("c1", seq: 5)
+        _ = await waitUntil("the commit's write, held at the gate") { store.isHolding }
+
+        socket.pushMessages("c9", [100])
+        await settle()
+        #expect(store.mostConcurrentSaves == 1, "the adoption write did not start beside the held one")
+        #expect(messages.count == 0, "100 is not handed over before its adoption entry has landed")
+
+        store.release()
+        _ = await waitUntil("100, once the adoption entry landed") { messages.count == 1 }
+        #expect(store.mostConcurrentSaves == 1, "never two saves in flight")
+        #expect(store.current.convSeqs["c9"] == 99, "the store ends with the adoption entry")
+        #expect(store.current.convSeqs["c1"] == 5)
+
+        let landed = store.savedSnapshots
+        if let first = landed.firstIndex(where: { $0.convSeqs["c9"] != nil }) {
+            #expect(landed[first...].allSatisfy { $0.convSeqs["c9"] == 99 }, "once on disk, c9 never left it")
+        } else {
+            Issue.record("the adoption entry never landed")
+        }
+
+        await client.disconnect()
     }
 }
 

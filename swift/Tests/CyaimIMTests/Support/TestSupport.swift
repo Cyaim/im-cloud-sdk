@@ -135,7 +135,7 @@ func makeOptions(
     userId: String = "alice",
     cursorStore: ImCursorStore = .inMemory(),
     cursorFlushInterval: Duration = .zero,
-    maxRepairPages: Int = 16,
+    maxRepairPages: Int = 64,
     maxResumePages: Int = 100,
     warningHandler: (@Sendable (String) -> Void)? = { _ in },
     tokenProvider: (@Sendable () async -> String?)? = nil,

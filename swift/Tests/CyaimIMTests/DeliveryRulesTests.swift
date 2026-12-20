@@ -125,7 +125,11 @@ struct DeliveryRulesTests {
 
     @Test("K4 liveFirstSightAdoptsAtSeqMinusOneBeforeHandover")
     func liveFirstSightAdoptsAtSeqMinusOneBeforeHandover() async throws {
-        let store = RecordingCursorStore()
+        // A store whose adoption save is held at a gate: the order "written, then handed over" is then
+        // asserted directly — nothing may come out while the write is still out — rather than read off
+        // a consumer that happens to look at the store soon enough (TypeScript asserts it inside the
+        // synchronous listener; Swift has no synchronous listener).
+        let store = GatedCursorStore()
         let rig = DeliveryRig()
         // A debounce long enough that only the synchronous adoption flush can have written the entry.
         let client = ImClient(options: rig.options(cursorStore: store.store, cursorFlushInterval: .seconds(60)))
@@ -143,7 +147,15 @@ struct DeliveryRulesTests {
         }
 
         let socket = try await rig.open(client)
+        store.holdOnce { $0.convSeqs["c1"] == 300 }
         socket.pushMessages("c1", [301])
+        _ = await waitUntil("the adoption write, held at the gate") { store.isHolding }
+        await settle()
+        #expect(messages.count == 0, "nothing is handed over while the adoption write is still out")
+        #expect(storedAtHandover.items.isEmpty)
+        #expect(store.current.convSeqs["c1"] == nil, "the entry has not landed yet")
+
+        store.release()
         _ = await waitUntil("301") { messages.count == 1 }
         _ = await waitUntil("the watcher") { storedAtHandover.items.count == 1 }
         #expect(storedAtHandover.items == [300], "the entry is on disk before the message is handed over")

@@ -195,9 +195,29 @@ for await event in im.sessionEvents() {
 
     case .pushTokenNotRegistered(let provider, let error):
         log.error("no offline push on this device: \(provider) \(String(describing: error))")
+
+    case .cursorStoreSaveFailed(let error):
+        // save() threw. The snapshot stays pending and the SDK writes it again on its own (1 s
+        // doubling to 30 s) — but a store that keeps failing is one a cold start cannot trust:
+        // look at the store (disk full, protection class, a closed database), not at the SDK.
+        log.error("cursor store is not saving: \(error)")
+
+    case .gapRepairStillFailing(let conversationId, let toSeq, let attempts, let lastError):
+        // A gap repair has kept failing long enough to reach its 30 s backoff. The SDK keeps
+        // retrying on this connection; record it, and consider telling the user the conversation
+        // may be incomplete until it catches up.
+        log.warning("\(conversationId) still missing up to \(toSeq) after \(attempts) tries: \(lastError)")
+
+    default:
+        // New cases are added as the contract grows; keep a default so a new SDK version compiles.
+        log.debug("session event: \(event)")
     }
 }
 ```
+
+`ImSessionEvent` gains cases over time — **write your `switch` over it with a `default:`**. A switch
+that lists every case and has no `default` stops compiling when you upgrade to a version that adds
+one (0.9.0 added `.cursorStoreSaveFailed` and `.gapRepairStillFailing`).
 
 Call `im.enterBackground()` on suspend to flush a pending commit, and `im.enterForeground()` on
 resume (below).
