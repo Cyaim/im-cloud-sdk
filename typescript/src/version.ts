@@ -13,7 +13,7 @@
  * so "we're on contract 1.0" answers "which endpoints do you have" without anyone having to ask
  * which platform (CONTRACT §9.1).
  */
-export const CONTRACT_VERSION = '1.0';
+export const CONTRACT_VERSION = '1.1';
 
 /** This package's own version. Keep it equal to `package.json`; it is sent as `cv`. */
 export const SDK_VERSION = '0.9.0';

@@ -1175,9 +1175,7 @@ class ImClient {
 /// "held for the SDK's own repair"): `1100`–`1102` (a fresh token cures them), `1201` AppDisabled,
 /// `2101` AppSuspended and `2102` AppDeleted (an operator, a payment or a restore within the
 /// protection period brings the application back, and its messages are still on the server).
-/// Settling on any of them would step the cursors over those messages for good. `2101` / `2102`
-/// are literals on purpose: no client SDK's error table names them yet, and the parity guard
-/// requires a code two SDKs name to be named by all five.
+/// Settling on any of them would step the cursors over those messages for good.
 ///
 /// 补洞的 held 码（契约 §7.3 一处定义）：1100–1102、1201、2101、2102——既不 settle、也不在本连接重试。
 const Set<int> _repairHeldCodes = <int>{
@@ -1185,8 +1183,8 @@ const Set<int> _repairHeldCodes = <int>{
   ImErrorCode.tokenExpired,
   ImErrorCode.tokenInvalid,
   ImErrorCode.appDisabled,
-  2101, // AppSuspended
-  2102, // AppDeleted
+  ImErrorCode.appSuspended,
+  ImErrorCode.appDeleted,
 };
 
 /// A server that never says `hasMore: false` gets this many `msg.sync` pages per repair, then the

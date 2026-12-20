@@ -217,6 +217,16 @@ public object ImErrorCode {
     public const val FileTooLarge: Int = 1702
     public const val StorageQuotaExceeded: Int = 1703
 
+    // ---- 2100: tenant lifecycle ----
+    // A device sees these on the handshake and on every call; a repair refused with either is
+    // held, not settled (CONTRACT §7.3). 租户生命周期：补洞被它们拒绝时按 held 处理。
+
+    /** Every tenant-API call is refused (unpaid bill); the console can still pay. 应用已停用（欠费）。 */
+    public const val AppSuspended: Int = 2101
+
+    /** The app is deleted and inside its protection window — restorable, unlike [AppNotFound]. 应用已删除（保护期内可恢复）。 */
+    public const val AppDeleted: Int = 2102
+
     // ---- 2400: push delivery ----
 
     /**

@@ -512,6 +512,42 @@ namespace Cyaim.Im.Tests
             }
         }
 
+        /// <summary>
+        /// §5.8, the conversation cursor: a session whose store could not be read does not move it,
+        /// in memory either. The run skipped every conversation it did not know (nothing is adopted),
+        /// so moving past them would stop the next run in this process listing them at all.
+        /// 存储读取失败的会话里，恢复流程连内存里的 conversationCursor 也不推进。
+        /// </summary>
+        [Test]
+        public void A_store_that_cannot_be_read_does_not_move_the_conversation_cursor_in_memory_either()
+        {
+            var store = new RecordingCursorStore().Seed("c1", 30).SeedConversationCursor(Newest);
+            store.FailLoad = true;
+
+            using (var harness = new ImTestHarness(null, store))
+            {
+                // The app hands its own position back (§5.8's recovery path), so the run has a known
+                // conversation that settles and one (c2) it may not adopt.
+                harness.Commit("c1", 50);
+                harness.Connect(answerResume: false);
+                Assert.That(harness.LastResume["conversationCursor"].WireLong(), Is.Zero);
+                harness.AnswerResume(ImFrames.ResumePage(JsonValue.NewArray()
+                    .Add(ImFrames.Conversation("c1", 50, Newest + 10))
+                    .Add(ImFrames.Conversation("c2", 9, Newest + 20))));
+
+                Assert.That(harness.Socket.CountOf("msg.sync"), Is.Zero, "c1 is level, c2 is unknown: no repair");
+                Assert.That(harness.Client.DeliveredSeqOf("c2"), Is.Zero, "c2 is not adopted");
+                Assert.That(harness.Client.CurrentCursors.ConversationCursor, Is.Zero,
+                    "the run settled, and still the conversation cursor stays where the session started");
+
+                harness.Reconnect();
+                Assert.That(harness.LastResume["conversationCursor"].WireLong(), Is.Zero,
+                    "the next run lists c2 again");
+                harness.AnswerResume();
+                Assert.That(store.Saves, Is.Zero);
+            }
+        }
+
         /// <summary>The recovery path §5.8 points at: the app hands its own cursors back.</summary>
         [Test]
         public void Committing_is_monotonic_so_cursors_can_be_re_derived_in_any_order()

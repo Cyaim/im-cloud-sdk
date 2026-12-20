@@ -653,7 +653,7 @@ struct TypedSurfaceTests {
 
     @Test("the SDK reports which contract it implements")
     func versionConstants() {
-        #expect(ImSdk.contractVersion == "1.0")
+        #expect(ImSdk.contractVersion == "1.1")
         #expect(ImSdk.packageVersion == "0.9.0")
         #expect(ImSdk.userAgent == "cyaim-swift/0.9.0")
     }

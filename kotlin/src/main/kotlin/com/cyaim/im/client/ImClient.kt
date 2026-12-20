@@ -1344,8 +1344,6 @@ public class ImClient(
          * AppDisabled, `2101` AppSuspended and `2102` AppDeleted (an operator, a payment or a restore
          * within the protection period brings the application back, and its messages are still on
          * the server). Settling on any of them would step the cursors over those messages for good.
-         * Numeric for 2101/2102 on purpose: the shared error table names them in no client SDK yet,
-         * and the parity guard requires a code two SDKs name to be named by all five.
          *
          * 补洞的 held 码（契约 §7.3 一处定义）：1100–1102、1201、2101、2102——既不 settle、也不在本连接重试。
          */
@@ -1354,8 +1352,8 @@ public class ImClient(
             ImErrorCode.TokenExpired,
             ImErrorCode.TokenInvalid,
             ImErrorCode.AppDisabled,
-            2101,
-            2102,
+            ImErrorCode.AppSuspended,
+            ImErrorCode.AppDeleted,
         )
     }
 }

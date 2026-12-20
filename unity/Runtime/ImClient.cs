@@ -637,6 +637,13 @@ namespace Cyaim.Im
         }
 
         /// <summary>Closes everything and releases the connection. Not reusable.</summary>
+        /// <remarks>
+        /// <b>Call it on the main thread</b> (the dispatcher thread — in Unity, from <c>OnDestroy</c>
+        /// or <c>OnApplicationQuit</c>, not from a worker task). Its last cursor write runs on the
+        /// calling thread; from any other thread it can overlap a write the dispatcher is making at
+        /// the same moment, and the older snapshot may land last. 请在主线程（调度器线程）调用：
+        /// 最后一次游标写在调用线程上执行，从别的线程调用可能与调度器上正在进行的写交叠，旧快照后落地。
+        /// </remarks>
         public void Dispose()
         {
             if (_disposed)
@@ -1876,9 +1883,7 @@ namespace Cyaim.Im
 
         /// <summary>
         /// Refusals that neither settle a repair nor are retried on the same connection
-        /// (sdk/CONTRACT.md §7.3, "held for the SDK's own repair" — the only definition). Numeric on
-        /// purpose for 2101 / 2102: the shared error table names them in no client SDK yet, and the
-        /// parity guard requires a code two SDKs name to be named by all five.
+        /// (sdk/CONTRACT.md §7.3, "held for the SDK's own repair" — the only definition).
         /// 补洞的 held 码（契约 §7.3 一处定义）：1100–1102、1201、2101、2102。
         /// </summary>
         private static bool IsRepairHeld(int code)
@@ -1887,8 +1892,8 @@ namespace Cyaim.Im
                    code == ImErrorCode.TokenExpired ||
                    code == ImErrorCode.TokenInvalid ||
                    code == ImErrorCode.AppDisabled ||
-                   code == 2101 ||
-                   code == 2102;
+                   code == ImErrorCode.AppSuspended ||
+                   code == ImErrorCode.AppDeleted;
         }
 
         /// <summary>
@@ -2171,7 +2176,11 @@ namespace Cyaim.Im
                     }
                 }
 
-                if (generation == Volatile.Read(ref _resumeGeneration) &&
+                // A store that could not be read moves no cursor, not even in memory (§5.8): this run
+                // adopted nothing it did not know, so moving past those conversations would stop the
+                // next run listing them at all.
+                if (_cursorsUsable &&
+                    generation == Volatile.Read(ref _resumeGeneration) &&
                     runMaxUpdatedAt > _snapshot.ConversationCursor)
                 {
                     _snapshot.ConversationCursor = runMaxUpdatedAt;

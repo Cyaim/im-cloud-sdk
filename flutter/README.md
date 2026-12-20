@@ -115,6 +115,11 @@ Three rules follow, and they are why the API looks the way it does:
   will never refill; clearing cursors but keeping messages costs a full re-download. `im.logout()`
   takes `clearCursors:` for exactly this decision, and defaults to `false` — an app that keeps
   messages for a fast re-login keeps the cursors too.
+- **One client per store at a time.** `load` and `save` move the whole snapshot, so two live
+  clients on one store overwrite each other's entries — the SDK cannot stop that through the store.
+  Before switching clients (a re-login, a rebuilt client), finish `await im.logout()` — or
+  `await im.flushCursors()` then `await im.disconnect()` — on the old one, and do not call `commit`
+  on it after that.
 
 Scope the store by **(endpoint host, appId, userId)** with `ImCursorStore.scopeKey`. Not the device
 id: the file is already local to the device, and it is account switching on a shared handset that

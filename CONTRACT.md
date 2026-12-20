@@ -618,6 +618,13 @@ keeping cursors means the app shows an empty conversation it will never refill. 
 while clearing cursors means a full re-download and duplicate delivery. Logout clears both only if
 logout clears the local messages; an app that keeps messages for fast re-login keeps the cursors too.
 
+**Owner: one client instance per store at a time.** `load` and `save` move the whole snapshot, so
+two live clients on one store overwrite each other's entries whether or not either has
+disconnected — the SDK cannot stop that through this interface. Before switching clients (a
+re-login, a rebuilt client), finish `logout()` — or flush the cursors and disconnect — on the old
+instance first, and call `commit` on it no more after that. Two live clients on one store are not
+supported.
+
 ### 5.4 Committing
 
 ```
@@ -1198,7 +1205,7 @@ all five stay `0.9.0`. **The first publish ends this exemption**, and the next r
 costs a MAJOR. Anyone reading the bullet, seeing seven endpoints gone and no bump, should not
 conclude the rule is dead — it was applied, and its precondition was missing.
 
-Every SDK exposes the contract version as a constant (`ImSdk.contractVersion`, currently `"1.0"`,
+Every SDK exposes the contract version as a constant (`ImSdk.contractVersion`, currently `"1.1"`,
 sourced from `endpoint-inventory.json`) and sends its own package version as the `cv` handshake
 parameter. A support ticket then carries both without anyone having to ask.
 
@@ -1567,8 +1574,8 @@ endpoint is written, by the person who knows, not months later by whoever picks 
 
 ### 11.1 Changes to required behaviour
 
-- **2026-12-20 — one baseline for every conversation; repairs that settle; commits that do not
-  cross a hole.** §5.2(2) and (4), §5.4, §5.5 (live first sight; an own-send acknowledgement above
+- **2026-12-20 (contract 1.1) — one baseline for every conversation; repairs that settle; commits
+  that do not cross a hole.** §5.2(2) and (4), §5.4, §5.5 (live first sight; an own-send acknowledgement above
   a hole repairs it first; a failed write is retried), §5.6 steps 1, 3, 5, 8, 9 (the held codes
   `1100`–`1102`, `1201`, `2101`, `2102` neither settle nor are retried, defined once in §7.3),
   §5.7, §5.9 (an all-hidden page with `hasMore` continues from `cursor + limit`), §5.10
@@ -1586,6 +1593,9 @@ endpoint is written, by the person who knows, not months later by whoever picks 
   duplicate delivery on every reconnect for an app that never commits; Unity repairing the whole
   history on every reconnect; Swift's `seq − 1` floor redelivering; a live-first-seen conversation
   existing only in memory; a committed conversation's failed repair waiting for the next reconnect;
-  `conversationCursor` advancing past a failed repair. `contractVersion` moves from `"1.0"` to
-  `"1.1"` in one change, once all five SDKs implement these rules — not before, and not one SDK at a
-  time.
+  `conversationCursor` advancing past a failed repair. `contractVersion` moved from `"1.0"` to
+  `"1.1"` in one change once all five SDKs implemented these rules — not before, and not one SDK at
+  a time. The handshake's `cv` is the package version, and the server rejects no connection by
+  contract version: 1.0 and 1.1 clients run side by side against the same server, and a 1.0 store
+  snapshot loads unchanged in 1.1. §5.3 also gained the one-owner-per-store rule (scope, not a
+  behaviour change).

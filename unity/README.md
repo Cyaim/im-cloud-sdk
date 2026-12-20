@@ -98,6 +98,10 @@ Consequences worth knowing before you ship:
 - **The cursor store and your message store have one lifetime**, cursors first. Clearing messages
   while keeping cursors leaves a conversation the app will never refill; clearing cursors while
   keeping messages costs a full re-download and duplicate delivery.
+- **One client per store at a time.** `Load` and `Save` move the whole snapshot, so two live
+  clients on one store overwrite each other's entries — the SDK cannot stop that through the store.
+  Before switching clients (a re-login, a rebuilt client), finish `await LogoutAsync()` or
+  `Disconnect()` (it makes the last write) on the old one, and do not call `Commit` on it after that.
 
 Stores:
 

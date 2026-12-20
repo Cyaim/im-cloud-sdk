@@ -20,7 +20,7 @@ public enum ImSdk {
     public static let packageVersion = "0.9.0"
 
     /// The client contract this build implements. Sourced from `sdk/endpoint-inventory.json`.
-    public static let contractVersion = "1.0"
+    public static let contractVersion = "1.1"
 
     /// What goes into `cv` when the host app has not named itself.
     public static let userAgent = "cyaim-swift/\(packageVersion)"

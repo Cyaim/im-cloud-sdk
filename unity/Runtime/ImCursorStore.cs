@@ -555,7 +555,7 @@ namespace Cyaim.Im
         /// <c>sdk/endpoint-inventory.json</c> and identical across all five client SDKs, so it
         /// answers "which endpoints do you have" without anyone having to ask which platform.
         /// </summary>
-        public const string ContractVersion = "1.0";
+        public const string ContractVersion = "1.1";
 
         /// <summary>
         /// This package's version, sent as the <c>cv</c> handshake parameter by default. Kept equal

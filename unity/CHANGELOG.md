@@ -8,6 +8,30 @@ to ask which platform.
 
 ## [Unreleased]
 
+### Changed (2026-12-20, contract 1.1)
+
+`ImSdk.contractVersion` is now `"1.1"` (CONTRACT §11.1): all five SDKs implement delivery rules A–E,
+so the number moves for all five at once. The server does not check it — the handshake's `cv` is the
+package version — so 1.0 and 1.1 clients run side by side, and a stored cursor snapshot loads
+unchanged. What an integrator can see, in one place (this is the only entry for them in this file):
+
+- **Within one process a reconnect no longer redelivers what was handed over but not committed**;
+  a cold start still does. An app that relied on a reconnect to replay what it dropped has to stop
+  committing what it has not stored.
+- **A failed gap repair is retried on the same connection** with backoff (1 s, doubling to 30 s,
+  ±20 %), instead of waiting for the next reconnect.
+- **A process whose cursor store could not be read** (`load` threw or returned corrupt data) keeps
+  cursors in memory only for the rest of the session: it adopts nothing and writes nothing.
+- **A store whose `load` never returns holds connecting and delivery until it does** — the SDK puts
+  no deadline on your store, so give your own store a timeout.
+- **One client per store at a time** (CONTRACT §5.3, also in the README): before switching clients, finish `await LogoutAsync()` or `Disconnect()` (it makes the last write) on the old one, and do not call `Commit` on it after that.
+- `ImErrorCode.AppSuspended` (`2101`) and `ImErrorCode.AppDeleted` (`2102`) are named; the check for codes that hold a repair uses the names.
+- What the rules are, for Unity, which had no entry for them: **A** on every reconnect `DeliveredSeqOf` resets to `max(committed, what this process received without a gap)` for every conversation and the repair range is computed from it; **B** a conversation first seen live (a pushed message or your own send's acknowledgement) is adopted at `seq − 1` and written before the message is handed over; **C** a `conn.sync` run moves `conversationCursor` only when every repair it started settled (held codes `1100`–`1102`, `1201`, `2101`, `2102` neither settle nor retry); **D** the same-connection retry above, dropped when the socket leaves `Open` and on `Disconnect` / `LogoutAsync` / `Dispose`; **E** `Commit` never carries the stored cursor over a hole — a commit above it is held and lands when the hole is repaired.
+- **Two new events on `ImClient`:** `CursorStoreSaveFailed` (`ImCursorStoreException`) on every failed cursor write — the snapshot stays pending and is written again on a timer (`CursorFlushInterval`, 1 s when zero, doubling to 30 s) — and `GapRepairStillFailing` (`ImGapRepairFailure`) once per repair retry that has backed off to 30 s.
+- A session whose store could not be read no longer moves `conversationCursor` in memory either; the next run in that process lists the same conversations again.
+- `Dispose()` is documented as main-thread only: its last cursor write runs on the calling thread, and from another thread it could overlap one the dispatcher is making.
+- Tests: `RepairOutcomesTests.A_repair_queued_behind_one_on_a_dying_socket_arms_no_retry` (the only case that fails if the retry is armed without the same-connection, still-`Open` check) and `CursorStoreTests.A_store_that_cannot_be_read_does_not_move_the_conversation_cursor_in_memory_either`.
+
 ### Added
 
 - **Single-chat ids (2026-10-29)**: `ImConversationIds.SingleConversationId(a, b)` gives the id the

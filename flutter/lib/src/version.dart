@@ -16,7 +16,7 @@ abstract final class ImSdk {
   /// Bumped in lockstep across all five SDKs by `sdk/CONTRACT.md` §11. It is deliberately not
   /// derived from [packageVersion]: a patch release changes the package version and not the
   /// contract, and conflating them is how a support engineer ends up comparing the wrong numbers.
-  static const String contractVersion = '1.0';
+  static const String contractVersion = '1.1';
 
   /// This package's own version. Keep in step with `pubspec.yaml` — the release checklist in
   /// `sdk/CONTRACT.md` §9.5 bumps both, and pub.dev will publish whatever the manifest says

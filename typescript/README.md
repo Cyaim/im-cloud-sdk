@@ -89,6 +89,11 @@ other, cursors first. Clearing messages while keeping cursors shows an empty con
 never refill; keeping messages while clearing cursors costs a full re-download and a wave of
 duplicates.
 
+**One client per store at a time.** `load` and `save` move the whole snapshot, so two live clients
+on one store overwrite each other's entries — the SDK cannot stop that through the store. Before
+switching clients (a re-login, a rebuilt client), finish `await logout()` — or `await flushCursors()`
+then `disconnect()` — on the old one, and do not call `commit()` on it after that.
+
 | Store | Use |
 |---|---|
 | `ImCursorStore.localStorage(scope, keyPrefix?)` | Browsers. Throws at construction where there is no `localStorage`, rather than silently forgetting. |

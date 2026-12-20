@@ -28,7 +28,7 @@ public object ImSdk {
     public const val version: String = "0.9.0"
 
     /** From `sdk/endpoint-inventory.json`'s `contractVersion`. */
-    public const val contractVersion: String = "1.0"
+    public const val contractVersion: String = "1.1"
 
     /**
      * Tiers of `sdk/CONTRACT.md` §3 this build types in full.

@@ -1167,7 +1167,7 @@ namespace Cyaim.Im.Tests
         [Test]
         public void The_contract_version_is_reported_so_a_ticket_carries_it()
         {
-            Assert.That(ImSdk.ContractVersion, Is.EqualTo("1.0"));
+            Assert.That(ImSdk.ContractVersion, Is.EqualTo("1.1"));
             Assert.That(ImSdk.PackageVersion, Is.EqualTo("0.9.0"));
         }
 

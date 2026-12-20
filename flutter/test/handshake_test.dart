@@ -33,7 +33,7 @@ void main() {
       // a ticket carries the build without anyone having to ask which one the customer is on.
       expect(url.queryParameters['cv'], ImSdk.packageVersion);
       expect(ImSdk.packageVersion, '0.9.0');
-      expect(ImSdk.contractVersion, '1.0');
+      expect(ImSdk.contractVersion, '1.1');
 
       await client.dispose();
     });

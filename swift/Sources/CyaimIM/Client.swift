@@ -199,12 +199,12 @@ public actor ImClient {
     /// Refusals that neither settle a repair nor are retried on the same connection (CONTRACT §7.3,
     /// "held for the SDK's own repair" — the one definition): `1100`–`1102` (a fresh token cures
     /// them), `1201` AppDisabled, `2101` AppSuspended, `2102` AppDeleted (an operator, a payment or a
-    /// restore brings the application back, and its messages are still on the server). Numeric on
-    /// purpose, as in TypeScript: `2101` / `2102` are named in no client SDK's error table yet, and
-    /// the parity guard requires a code two SDKs name to be named by all five.
+    /// restore brings the application back, and its messages are still on the server).
     ///
     /// 补洞的 held 码（契约 §7.3 一处定义）：1100–1102、1201、2101、2102——既不 settle，也不在本连接重试。
-    private static let repairHeldCodes: Set<Int> = [1100, 1101, 1102, 1201, 2101, 2102]
+    private static let repairHeldCodes: Set<ImErrorCode> = [
+        .unauthorized, .tokenExpired, .tokenInvalid, .appDisabled, .appSuspended, .appDeleted,
+    ]
 
     private var repairRetries: [String: RepairRetry] = [:]
     private var lastRepairError: [String: any Error] = [:]
@@ -1559,7 +1559,7 @@ public actor ImClient {
             return .retry
         }
 
-        if Self.repairHeldCodes.contains(failure.code.rawValue) {
+        if Self.repairHeldCodes.contains(failure.code) {
             await log.write("warn", "repair \(range) refused with \(failure.code); left for the next conn.sync run")
             return .held
         }

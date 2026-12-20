@@ -84,13 +84,18 @@ export function withRepairTimers(options: ImClientOptions, timers: ImTimers): Im
  * "held for the SDK's own repair"): `1100`–`1102` (a fresh token cures them), `1201` AppDisabled,
  * `2101` AppSuspended and `2102` AppDeleted (an operator, a payment or a restore within the
  * protection period brings the application back, and its messages are still on the server). Settling
- * on any of them would step the cursors over those messages for good. Numeric on purpose: the shared
- * error table names `2101`/`2102` in no client SDK yet, and the parity guard requires a code two SDKs
- * name to be named by all five.
+ * on any of them would step the cursors over those messages for good.
  *
  * 补洞的 held 码（契约 §7.3 一处定义）：1100–1102、1201、2101、2102——既不 settle、也不在本连接重试。
  */
-const REPAIR_HELD_CODES: ReadonlySet<number> = new Set([1100, 1101, 1102, 1201, 2101, 2102]);
+const REPAIR_HELD_CODES: ReadonlySet<number> = new Set<number>([
+  ImErrorCode.Unauthorized,
+  ImErrorCode.TokenExpired,
+  ImErrorCode.TokenInvalid,
+  ImErrorCode.AppDisabled,
+  ImErrorCode.AppSuspended,
+  ImErrorCode.AppDeleted,
+]);
 
 /**
  * What a repair came to — three outcomes, not two (CONTRACT §5.6 step 9, §5.10):

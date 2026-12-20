@@ -438,6 +438,48 @@ namespace Cyaim.Im.Tests
             }
         }
 
+        /// <summary>
+        /// The second repair queued behind the first on a dying socket is only sent once the
+        /// connection is already Reconnecting, and fails there locally. Unlike the repair in flight
+        /// (which fails while the state still reads Open and is undone by the drop that follows),
+        /// only the "same connection, still Open" check stops this one arming a timer for a socket
+        /// that is gone (§5.10). The next run repairs both holes, each seq once.
+        /// 死 socket 上排在后面的第二个补洞在 Reconnecting 下才发出、本地失败：只有「同一连接、仍然 Open」
+        /// 那道检查挡得住它给已死的连接挂定时器。（S5 监工探针 Z4 收编。）
+        /// </summary>
+        [Test]
+        public void A_repair_queued_behind_one_on_a_dying_socket_arms_no_retry()
+        {
+            var store = new RecordingCursorStore().Seed("c1", 3);
+            using (var harness = new ImTestHarness(null, store))
+            {
+                var delivered = Rig.Record(harness);
+                harness.Connect();
+                harness.PushMessage("c1", 8);
+                Rig.AssertRepair(harness, 4, 7);
+                harness.PushMessage("c1", 12);
+
+                harness.Reconnect();
+                harness.AnswerResume();
+                var timers = harness.Dispatcher.PendingTimers;
+                harness.Advance(TimeSpan.FromSeconds(1.5));
+                Assert.That(harness.Dispatcher.PendingTimers, Is.EqualTo(timers), "no stale retry timer");
+                Rig.Quiet(harness, TimeSpan.FromSeconds(60));
+                Assert.That(harness.Socket.CountOf("msg.sync"), Is.Zero);
+                Assert.That(Rig.Seqs(delivered), Is.EqualTo(new long[] { 8, 12 }));
+
+                harness.Reconnect();
+                harness.AnswerResume(Rig.Listing(Rig.Gaps("c1", 4L), Rig.Conv("c1", 12, Rig.T + 1)));
+                Rig.AssertRepair(harness, 4, 12);
+                harness.Socket.Reply("msg.sync", Rig.Window("c1", 4, 12));
+                harness.Pump();
+                foreach (var seq in new long[] { 4, 5, 6, 7, 9, 10, 11 })
+                {
+                    Assert.That(Rig.Count(Rig.Seqs(delivered), seq), Is.EqualTo(1), "hole " + seq);
+                }
+            }
+        }
+
         [Test]
         public void Probe_D_two_failed_live_repairs_in_one_conversation_fold_into_one_retry_each_hole_seq_once()
         {

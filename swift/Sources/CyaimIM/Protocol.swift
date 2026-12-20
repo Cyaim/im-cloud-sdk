@@ -133,6 +133,16 @@ public struct ImErrorCode: RawRepresentable, Hashable, Sendable, Codable, Custom
     public static let fileTooLarge = ImErrorCode(1702)
     public static let storageQuotaExceeded = ImErrorCode(1703)
 
+    // 2100-2199 tenant lifecycle. A device sees these on the handshake and on every call; a repair
+    // refused with either is held, not settled (CONTRACT §7.3).
+    // 租户生命周期：补洞被它们拒绝时按 held 处理（契约 §7.3）。
+
+    /// Every tenant-API call is refused (unpaid bill); the console can still pay. 应用已停用（欠费）。
+    public static let appSuspended = ImErrorCode(2101)
+
+    /// The app is deleted and inside its protection window — restorable, unlike `appNotFound`. 应用已删除（保护期内可恢复）。
+    public static let appDeleted = ImErrorCode(2102)
+
     /// No delivery record matches. The row is kept seven days, or the notification did not come from this platform at all. `clicked` swallows it: a click count one short is not an application's problem, and there is nothing a user could do about it.
     ///
     /// 没有匹配的投递记录：记录只保留七天，或者这条通知根本不是本平台发的。

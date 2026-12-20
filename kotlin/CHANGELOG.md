@@ -13,6 +13,27 @@ published as `ImSdk.contractVersion`.
 First published release. The version is deliberately below 1.0.0: `1.0.0` is reserved for contract
 tiers T0 and T1 complete on **all five** SDKs. Nothing before this was ever published.
 
+### Changed (2026-12-20, contract 1.1)
+
+`ImSdk.contractVersion` is now `"1.1"` (CONTRACT §11.1): all five SDKs implement delivery rules A–E,
+so the number moves for all five at once. The server does not check it — the handshake's `cv` is the
+package version — so 1.0 and 1.1 clients run side by side, and a stored cursor snapshot loads
+unchanged. What an integrator can see, in one place (Details in the 2026-12-20 sections below.):
+
+- **Within one process a reconnect no longer redelivers what was handed over but not committed**;
+  a cold start still does. An app that relied on a reconnect to replay what it dropped has to stop
+  committing what it has not stored.
+- **A failed gap repair is retried on the same connection** with backoff (1 s, doubling to 30 s,
+  ±20 %), instead of waiting for the next reconnect.
+- **A process whose cursor store could not be read** (`load` threw or returned corrupt data) keeps
+  cursors in memory only for the rest of the session: it adopts nothing and writes nothing.
+- **A store whose `load` never returns holds connecting and delivery until it does** — the SDK puts
+  no deadline on your store, so give your own store a timeout.
+- **One client per store at a time** (CONTRACT §5.3, also in the README): before switching clients, finish `logout()` — or `flushCursors()` then `close()` — on the old one, and do not call `commit` on it after that.
+- `ImErrorCode.AppSuspended` (`2101`) and `ImErrorCode.AppDeleted` (`2102`) are named; `RepairHeldCodes` uses the names.
+- **New: `ImClient.errors`** (`SharedFlow<ImException>`) — failures the SDK hits with nobody's call to throw them from: every failed cursor write (retried on its own), and a gap repair whose retry has backed off to 30 s (once per retry).
+- **`close()` can return before its last cursor write lands** when another write is already in flight: that write goes on after it in the store context, as in TypeScript. Await `flushCursors()` first when the next thing is a new client on the same store.
+
 ### Changed (2026-12-20, one baseline, repairs with outcomes, commits that do not cross a hole)
 
 CONTRACT §11.1, rules A–E, ported from the TypeScript reference. `contractVersion` stays `"1.0"`

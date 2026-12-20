@@ -120,6 +120,10 @@ Four consequences to design around:
   destroys the other, cursors first. Clearing messages while keeping cursors shows an empty
   conversation that will never refill; clearing cursors while keeping messages costs a full
   re-download. A logout that keeps messages for a fast re-login keeps the cursors too.
+- **One client per store at a time.** `load` and `save` move the whole snapshot, so two live
+  clients on one store overwrite each other's entries — the SDK cannot stop that through the store.
+  Before switching clients (a re-login, a rebuilt client), finish `logout()` — or `flushCursors()`
+  then `close()` — on the old one, and do not call `commit` on it after that.
 - **Scope the file per account.** The scope key is `(endpoint host, appId, userId)`, stamped into
   the snapshot. Point two accounts at one path and the SDK notices and starts clean rather than
   handing one user another's cursors — but the second account's write still costs the first its

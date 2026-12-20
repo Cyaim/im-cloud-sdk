@@ -1,6 +1,6 @@
 {
   "$comment": "Ship tiers for every [WebSocket] endpoint. This is the ONE hand-maintained input to Build-EndpointInventory.ps1: everything else in endpoint-inventory.json is derived from src/IM.Server. Adding a server endpoint without tiering it here fails the generator on purpose. Rationale for the tier boundaries is sdk/CONTRACT.md §3. 这是生成器唯一的人工输入：新增服务端端点却不在此分层，生成器会刻意失败。",
-  "contractVersion": "1.0",
+  "contractVersion": "1.1",
 
   "tiers": {
     "T0": {

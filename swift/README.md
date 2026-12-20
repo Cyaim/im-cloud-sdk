@@ -68,7 +68,7 @@ Swift 6, strict concurrency, no dependencies. The client is an `actor`, every ca
 completion handler, no "which queue does this come back on" — a callback-based SDK in 2026 is a
 tell, and so is one that hands you a `[String: Any]`.
 
-This build implements client contract **1.0** (`ImSdk.contractVersion`) and ships as **0.9.0**
+This build implements client contract **1.1** (`ImSdk.contractVersion`) and ships as **0.9.0**
 (`ImSdk.version`). Both go out in the `cv` handshake parameter, so a support ticket carries them
 without anyone having to ask.
 
@@ -172,6 +172,11 @@ one file and the second one to sign in inherits the first one's cursors.
 **The cursor store and your message store have exactly one lifetime.** Whatever destroys one destroys
 the other, and in that order — cursors first. Clearing messages while keeping cursors shows an empty
 conversation that will never refill; keeping messages while clearing cursors costs a full re-download.
+
+**One client per store at a time.** `load` and `save` move the whole snapshot, so two live clients on
+one store overwrite each other's entries — the SDK cannot stop that through the store. Before switching
+clients (a re-login, a rebuilt client), finish `await logout()` or `await disconnect()` (it makes the
+last write) on the old one, and do not call `commit` on it after that.
 
 ### Things the SDK has to tell you
 

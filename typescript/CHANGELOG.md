@@ -14,7 +14,26 @@ First published release. The version is deliberately **below 1.0**: the previous
 manifest was never published and was a promise the SDK did not keep, with tier T1 at 8 of 18
 endpoints. `1.0.0` is reserved for T0 + T1 complete on all five SDKs.
 
-Implements [`sdk/CONTRACT.md`](../CONTRACT.md) contract version `1.0`.
+Implements [`sdk/CONTRACT.md`](../CONTRACT.md) contract version `1.1`.
+
+### Changed (2026-12-20, contract 1.1)
+
+`ImSdk.contractVersion` is now `"1.1"` (CONTRACT §11.1): all five SDKs implement delivery rules A–E,
+so the number moves for all five at once. The server does not check it — the handshake's `cv` is the
+package version — so 1.0 and 1.1 clients run side by side, and a stored cursor snapshot loads
+unchanged. What an integrator can see, in one place (Details in the 2026-12-20 sections below.):
+
+- **Within one process a reconnect no longer redelivers what was handed over but not committed**;
+  a cold start still does. An app that relied on a reconnect to replay what it dropped has to stop
+  committing what it has not stored.
+- **A failed gap repair is retried on the same connection** with backoff (1 s, doubling to 30 s,
+  ±20 %), instead of waiting for the next reconnect.
+- **A process whose cursor store could not be read** (`load` threw or returned corrupt data) keeps
+  cursors in memory only for the rest of the session: it adopts nothing and writes nothing.
+- **A store whose `load` never returns holds connecting and delivery until it does** — the SDK puts
+  no deadline on your store, so give your own store a timeout.
+- **One client per store at a time** (CONTRACT §5.3, also in the README): before switching clients, finish `await logout()` — or `await flushCursors()` then `disconnect()` — on the old one, and do not call `commit()` on it after that.
+- `ImErrorCode.AppSuspended` (`2101`) and `ImErrorCode.AppDeleted` (`2102`) are named; the set of codes that hold a repair uses the names.
 
 ### Changed (2026-12-20, a repair has an outcome)
 
