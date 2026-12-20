@@ -240,6 +240,39 @@ final class RecordingCursorStore: @unchecked Sendable {
     }
 }
 
+/// The read side the test stores share — ``RecordingCursorStore``, `FlakyCursorStore`,
+/// `GatedCursorStore` — so one helper can wait on any of them.
+protocol ObservableCursorStore: AnyObject, Sendable {
+    /// What a load would return now: the last snapshot that landed.
+    var current: ImCursorSnapshot { get }
+    /// Every snapshot that landed, in order.
+    var savedSnapshots: [ImCursorSnapshot] { get }
+}
+
+extension RecordingCursorStore: ObservableCursorStore {}
+
+/// Waits until the store itself holds a snapshot satisfying `condition`.
+///
+/// Every cursor write runs on the client's write chain — a task of its own, after the actor state it
+/// writes has already changed. A test that waits on that actor state (`cursorSnapshot()`,
+/// `committedSeq(in:)`) and then reads the store is racing the chain: it usually wins, and loses when
+/// the pool runs the waiting test first (the cold-start `conversationCursor` case on SDK main,
+/// 2026-12-20). Wait on the store. Not needed straight after a call that itself awaits the write —
+/// ``ImClient/enterBackground()``, ``ImClient/disconnect()``, ``ImClient/connect()`` — or after
+/// something the SDK only does once its write has landed (handing over a first-sight message,
+/// requesting the next `conn.sync` page after an adoption, a reload event after a decline).
+///
+/// 游标写在客户端的写链上异步落地：等内部状态再读存储是在跟写链赛跑，要等存储本身。
+@discardableResult
+func waitUntilStored(
+    _ store: some ObservableCursorStore,
+    _ description: String,
+    timeout: Duration = .seconds(3),
+    _ condition: @escaping @Sendable (ImCursorSnapshot) -> Bool
+) async -> Bool {
+    await waitUntil("the store holds \(description)", timeout: timeout) { condition(store.current) }
+}
+
 /// A store whose `load()` throws. §5.8's whole point is that this is not the same as an empty one.
 struct CursorStoreFailure: Error, Sendable {
     let reason: String

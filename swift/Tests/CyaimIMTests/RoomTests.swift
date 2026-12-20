@@ -473,7 +473,7 @@ struct RoomTests {
         await client.commit("r_lobby", seq: 0)
         await client.commit("c1", seq: 4)
         await client.enterBackground()
-        _ = await waitUntil("the real commit reached the store") { store.current.convSeqs["c1"] == 4 }
+        _ = await waitUntilStored(store, "the real commit") { $0.convSeqs["c1"] == 4 }
 
         #expect(await client.committedSeq(in: "r_lobby") == 0)
         #expect(await client.committedSeq(in: "c1") == 4)

@@ -453,7 +453,7 @@ struct DeliveryRuleProbeTests {
         await settle()
         socket.replyResume(resume, conversations: [conversationPayload("c1", maxSeq: 305, updatedAt: Self.T)])
 
-        _ = await waitUntil("the adoption") { store.current.convSeqs["c1"] == 305 }
+        _ = await waitUntilStored(store, "the adoption") { $0.convSeqs["c1"] == 305 }
         await settle()
         #expect(messages.count == 0, "nothing below the adoption point is handed over")
         #expect(socket.requests(for: "msg.sync").isEmpty)

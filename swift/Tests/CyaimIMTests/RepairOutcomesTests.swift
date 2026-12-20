@@ -156,7 +156,7 @@ struct RepairOutcomesTests {
             socket.replyFailure(repair, code: code)
 
             if settles {
-                _ = await waitUntil("\(code): the run completes") { store.current.conversationCursor == T + 5 }
+                _ = await waitUntilStored(store, "\(code): the run completes") { $0.conversationCursor == T + 5 }
                 await settle()
                 #expect(reloadedConversations(events) == ["c1"], "\(code): conversationNeedsReload once")
                 #expect(await client.highestSeq(in: "c1") == 15, "\(code): deliveredSeq at toSeq")
@@ -986,7 +986,7 @@ struct DeliveryProbeConformanceTests {
         let socketA = try await rigA.open(a)
         socketA.pushMessages("c1", [301])
         _ = await waitUntil("301") { messagesA.count == 1 }
-        _ = await waitUntil("the adoption") { store.current.convSeqs["c1"] == 300 }
+        _ = await waitUntilStored(store, "the adoption") { $0.convSeqs["c1"] == 300 }
         store.failOnce { $0.convSeqs["c1"] == 301 }
         await a.commit("c1", seq: 301)
         await a.disconnect()
@@ -1014,7 +1014,7 @@ struct DeliveryProbeConformanceTests {
         let socketB = try await rigB.open(b)
         socketB.pushMessages("c9", [100])
         _ = await waitUntil("100") { messagesB.count == 1 }
-        _ = await waitUntil("B's adoption") { store.current.convSeqs["c9"] == 99 }
+        _ = await waitUntilStored(store, "B's adoption") { $0.convSeqs["c9"] == 99 }
         let writesAfterB = store.savedSnapshots.count
 
         // Long past A's retry interval: nothing from A lands over B's entry.

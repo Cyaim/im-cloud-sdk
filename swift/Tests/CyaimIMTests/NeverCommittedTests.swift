@@ -182,7 +182,7 @@ struct NeverCommittedTests {
         let messages = Collector(client.messages())
 
         let first = try await Self.open(client, gateway)
-        _ = await waitUntil("the adoption at zero") { store.current.convSeqs["empty"] == 0 }
+        _ = await waitUntilStored(store, "the adoption at zero") { $0.convSeqs["empty"] == 0 }
         #expect(await client.receivedSeq(in: "empty") == 0)
 
         server.land(through: 2)
@@ -213,7 +213,7 @@ struct NeverCommittedTests {
         let messages = Collector(client.messages())
 
         let first = try await Self.open(client, gateway)
-        _ = await waitUntil("the adoption at zero") { store.current.convSeqs["empty"] == 0 }
+        _ = await waitUntilStored(store, "the adoption at zero") { $0.convSeqs["empty"] == 0 }
 
         // "A record of 0" is not "no record": with no record 2 would start the mark and 1 would be
         // lost for good. The conversation is known, so 2 reveals a gap of 1 and the live path repairs

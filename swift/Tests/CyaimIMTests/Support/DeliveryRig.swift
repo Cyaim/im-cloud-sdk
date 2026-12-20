@@ -476,3 +476,6 @@ func waitUntilHandedOver(
         wanted.isSubset(of: Set(handedOver(messages, in: conversationId)))
     }
 }
+
+extension FlakyCursorStore: ObservableCursorStore {}
+extension GatedCursorStore: ObservableCursorStore {}

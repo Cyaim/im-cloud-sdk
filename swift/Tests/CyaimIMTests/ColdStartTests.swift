@@ -502,6 +502,9 @@ struct ColdStartTests {
         _ = await waitUntil("the cursor to settle") { await client.cursorSnapshot().conversationCursor == 9_999 }
 
         #expect(await client.cursorSnapshot().conversationCursor == 9_999)
+        // The in-memory cursor moves before its write is queued; the write runs on the client's write
+        // chain. Wait for the store itself, not for the actor state that precedes it.
+        _ = await waitUntilStored(store, "conversationCursor 9_999") { $0.conversationCursor == 9_999 }
         #expect(store.current.conversationCursor == 9_999)
 
         await client.disconnect()
