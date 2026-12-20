@@ -101,14 +101,21 @@ takes the directory from you — on Android `context.filesDir`, elsewhere whatev
 `ImCursorStore.inMemory()` is the explicit way to say you do not want any; it logs one warning and
 `cursorStoreState` reports `persistent = false`, so a test can assert on it.
 
-Three consequences to design around:
+Four consequences to design around:
 
 - **Delivery is at-least-once. Be idempotent on `messageId`.** Anything you received but never
   committed comes back after a cold start, and a gap repair can hand a message over twice — that is
   the mechanism working, not a bug. Within one process, a reconnect does not replay what was already
   handed to you. An app that never commits replays from the adoption point on every cold start, and
   past 500 messages (`maxAutoRepairSeq`) that becomes a whole-conversation reload
-  (`conversationNeedsReload`) instead.
+  (`conversationNeedsReload`) instead. A `commit` above a hole — a stretch the SDK has not managed
+  to fetch yet — is held, and lands when the hole is repaired; the stored cursor never steps over a
+  message you have not been handed.
+- **A repair that fails is retried on the same socket** — after 1 s, doubling to 30 s, ±20 % —
+  without waiting for a reconnect; one the server refuses for good (you are no longer in the group,
+  say) is skipped like an oversized gap and reported on `conversationNeedsReload`; one refused with
+  `1100`–`1102`, `1201`, `2101` or `2102` is left for the next connect. When the retry reaches the
+  30 s ceiling, and whenever a cursor write fails, `errors` hears about it.
 - **The cursor store and your message store have exactly one lifetime.** Whatever destroys one
   destroys the other, cursors first. Clearing messages while keeping cursors shows an empty
   conversation that will never refill; clearing cursors while keeping messages costs a full

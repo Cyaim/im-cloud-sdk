@@ -47,4 +47,37 @@ public object Backoff {
      */
     public fun nextDelay(attempt: Int, random: Random = Random.Default): Duration =
         random.nextLong(ceilingMillis(attempt)).milliseconds
+
+    // ------------------------------------------------------------ same-connection gap repair
+
+    /**
+     * First wait before retrying a failed gap repair on the same connection (CONTRACT.md §5.10) —
+     * a different schedule from the reconnect one above, on purpose: the reconnect spreads a whole
+     * fleet across a node coming back up, while this retries one conversation's `msg.sync` on a
+     * socket that is still open. 1 s, doubling, base pinned at 30 s, ±20 % jitter around the base.
+     *
+     * 同连接补洞重试（契约 §5.10）：1 秒起、每次翻倍、基数封顶 30 秒、围绕基数 ±20% 抖动——与重连的全抖动不是一套。
+     */
+    public const val REPAIR_RETRY_BASE_MS: Long = 1_000
+
+    /** The base never doubles past this; jitter is applied around it, so a draw can reach 36 s. */
+    public const val REPAIR_RETRY_MAX_MS: Long = 30_000
+
+    /** ±20 %: a draw is uniform in `base × [0.8, 1.2]`. */
+    public const val REPAIR_RETRY_JITTER: Double = 0.2
+
+    /** The un-jittered base for the 1-based [attempt]-th retry: 1, 2, 4, 8, 16, then 30 s for good. */
+    public fun repairRetryBaseMillis(attempt: Int): Long {
+        // Exponent clamped before it is used, so a conversation that fails for an hour cannot overflow it.
+        val doublings = (attempt - 1).coerceIn(0, 5)
+        return minOf(REPAIR_RETRY_MAX_MS, REPAIR_RETRY_BASE_MS shl doublings)
+    }
+
+    /**
+     * Delay before the 1-based [attempt]-th retry of a failed repair: the base ×[0.8, 1.2]. Jitter is
+     * applied around the capped base, so a single wait at the ceiling is 24–36 s (CONTRACT.md §5.10).
+     */
+    public fun repairRetryDelay(attempt: Int, random: Random = Random.Default): Duration =
+        (repairRetryBaseMillis(attempt) * (1 - REPAIR_RETRY_JITTER + 2 * REPAIR_RETRY_JITTER * random.nextDouble()))
+            .milliseconds
 }

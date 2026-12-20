@@ -366,29 +366,27 @@ class CursorTest {
     // ---------------------------------------------------------- 7. delivered vs committed
 
     /**
-     * `deliveredResetsToCommittedOnReconnect`.
+     * `deliveredResetsToBaselineOnReconnect` (CONTRACT.md §10 case 7, §5.2(2)).
      *
-     * Without the reset the repaired messages are dropped as duplicates by the very cursor that
-     * was too far ahead: the repair runs, the server sends the messages, and the application sees
-     * nothing at all — the worst possible shape for a bug, because every log says it worked.
+     * The reset is to `max(committedSeq, mark)`: what this process handed over is not handed over
+     * again because the socket reconnected, and the server's `gapsFrom` (computed from committedSeq)
+     * does not drag the repair back below it. A new process has no mark, so it replays everything
+     * above committedSeq. Without the reset the repaired messages are dropped as duplicates by the
+     * very cursor that was too far ahead.
+     *
+     * Until 2026-12-20 this case was `deliveredResetsToCommittedOnReconnect` and asserted that seq 6,
+     * delivered but never committed, came back after a reconnect in the same process ([6, 6]).
      */
     @Test
-    fun `a message delivered but never committed is delivered again after a reconnect`() = runTest {
+    fun `deliveredResetsToBaselineOnReconnect - not again in this process, again after a cold start`() = runTest {
         val gateway = FakeGateway()
-        var syncs = 0
         gateway.onRequest = { request ->
             when (request.target) {
-                // The first connect knows of no gap; the reconnect does, because the message the
-                // application never committed is still missing as far as the server can tell.
-                "conn.sync" -> if (++syncs == 1) {
-                    resumePage(request)
-                } else {
-                    resumePage(
-                        request,
-                        conversations = listOf(conversationJson("c1", maxSeq = 6)),
-                        gaps = mapOf("c1" to 6L),
-                    )
-                }
+                "conn.sync" -> resumePage(
+                    request,
+                    conversations = listOf(conversationJson("c1", maxSeq = 6)),
+                    gaps = mapOf("c1" to 6L),
+                )
                 "msg.sync" -> syncPage(request, "c1", listOf(6L))
                 else -> null
             }
@@ -399,8 +397,7 @@ class CursorTest {
         val received = collectMessages(client)
         openClient(client, gateway)
 
-        // Arrives live, reaches the application, and is never committed — the app crashed, or was
-        // killed, or simply had not finished its own write.
+        // Arrives live, reaches the application, and is never committed.
         gateway.latest.push(PushTarget.Message, messageJson("c1", 6))
         runCurrent()
         assertEquals(listOf(6L), received.map { it.seq })
@@ -413,12 +410,30 @@ class CursorTest {
         gateway.latest.opened()
         runCurrent()
 
-        assertEquals(listOf(6L, 6L), received.map { it.seq }, "seq 6 was never durable, so it comes back")
+        assertEquals(
+            mapOf("c1" to 5L),
+            gateway.latest.requestsTo("conn.sync").first().bodySeqMap("convSeqs"),
+            "convSeqs still reports committedSeq",
+        )
+        assertEquals(6L, client.deliveredSeq("c1"), "the baseline is the mark, not committedSeq")
+        assertTrue(gateway.latest.requestsTo("msg.sync").isEmpty(), "nothing owed above the baseline")
+        assertEquals(listOf(6L), received.map { it.seq }, "not handed over again in this process")
+
+        // A cold start on the same store: no mark, so the baseline is committedSeq and 6 comes again.
+        client.close()
+        val coldGateway = FakeGateway().apply { onRequest = gateway.onRequest }
+        val cold = newClient(coldGateway, store = RecordingCursorStore(store.held))
+        val coldReceived = collectMessages(cold)
+        openClient(cold, coldGateway)
+
+        val repair = coldGateway.latest.requestsTo("msg.sync").single()
+        assertEquals(6L, repair.bodyLong("fromSeq"))
+        assertEquals(listOf(6L), coldReceived.map { it.seq }, "seq 6 was never durable, so a cold start replays it")
 
         // And once the application does commit, it stops coming back.
-        client.commit("c1", 6)
+        cold.commit("c1", 6)
         runCurrent()
-        assertEquals(6L, store.held.convSeqs["c1"])
+        assertEquals(6L, cold.committedSeq("c1"))
     }
 
     @Test
@@ -427,6 +442,11 @@ class CursorTest {
         val store = RecordingCursorStore()
         val client = newClient(gateway, store = store)
         openClient(client, gateway)
+
+        // A commit lands only at or below what was received contiguously (CONTRACT.md §5.2(4)), so
+        // the messages come first. (Until 2026-12-20 this case committed with nothing received.)
+        for (seq in 1L..12L) gateway.latest.push(PushTarget.Message, messageJson("c1", seq))
+        runCurrent()
 
         client.commit("c1", 10)
         client.commit("c1", 4)
@@ -692,6 +712,13 @@ class CursorTest {
         // The adoption ignored the debounce window entirely.
         assertEquals(1, store.saves.size)
         assertEquals(12L, store.held.convSeqs["c1"])
+
+        // A commit lands only at or below what was received contiguously (CONTRACT.md §5.2(4)), so
+        // 13 and 14 arrive first. (Until 2026-12-20 this case committed them with nothing received.)
+        gateway.latest.push(PushTarget.Message, messageJson("c1", 13))
+        gateway.latest.push(PushTarget.Message, messageJson("c1", 14))
+        runCurrent()
+        assertEquals(1, store.saves.size, "a contiguous live message writes nothing")
 
         client.commit("c1", 13)
         client.commit("c1", 14)

@@ -51,19 +51,21 @@ class NeverCommittedTest {
         server.maxSeq["c1"] = 8
         reconnect(server.gateway)
         val first = server.gateway.latest
+        // Live first sight of seq 1 is an adoption at 0 (CONTRACT.md §5.5): an entry, never anything
+        // above it. (Until 2026-12-20 this asserted `{}` — no live first-sight adoption existed.)
         assertEquals(
-            emptyMap(),
+            mapOf("c1" to 0L),
             first.requestsTo("conn.sync").first().bodySeqMap("convSeqs"),
-            "never committed, never reported",
+            "never committed, reported at the adoption point",
         )
         val repair = assertNotNull(first.requestsTo("msg.sync").singleOrNull())
         assertEquals(6L, repair.bodyLong("fromSeq"))
         assertEquals(8L, repair.bodyLong("toSeq"))
         assertEquals((1L..8L).toList(), received.map { it.seq })
 
-        // Not adopted: the application still owns every commit for this conversation.
+        // Not adopted past the live first sight: the application still owns every commit above 0.
         assertEquals(0L, client.committedSeq("c1"))
-        assertFalse(store.saves.any { "c1" in it.convSeqs }, "the received mark is never written")
+        assertFalse(store.saves.any { (it.convSeqs["c1"] ?: 0L) != 0L }, "the received mark is never written")
 
         // Second reconnect: 9..10 landed. Still no replay of 1..8, still no loss.
         server.maxSeq["c1"] = 10
@@ -135,12 +137,15 @@ class NeverCommittedTest {
     }
 
     @Test
-    fun `does not move the mark past a page that returned nothing but said hasMore`() = runTest {
-        // An all-hidden page falls back to `page.maxSeq` for its next cursor, and that is the
-        // conversation's maximum, not how far the page scanned. Moving the mark to it would step
-        // over seqs nobody has read; leaving it costs one more repair on the next reconnect.
+    fun `moves the mark over a page that returned nothing but said hasMore by exactly what the page read`() = runTest {
+        // An all-hidden page with `hasMore` read `limit` raw rows from its cursor (CONTRACT.md §5.9):
+        // every seq in [cursor, cursor + limit − 1] is hidden, so the mark crosses that span — and not
+        // one seq further. Until 2026-12-20 the next cursor was `page.maxSeq + 1` (the conversation's
+        // maximum, not how far the page read) and the mark stayed put; that skipped the rest of the
+        // range for good, and this case was "does not move the mark past a page that returned
+        // nothing but said hasMore".
         val server = FakeServer()
-        val client = newClient(server.gateway)
+        val client = newClient(server.gateway, maxAutoRepairSeq = 1000)
         val received = collectMessages(client)
         openClient(client, server.gateway)
 
@@ -148,18 +153,30 @@ class NeverCommittedTest {
         server.gateway.latest.push(PushTarget.Message, messageJson("c1", 2))
         runCurrent()
 
-        server.maxSeq["c1"] = 10
-        server.emptyMorePages = true
+        server.maxSeq["c1"] = 600
+        server.emptyMorePages = 1
+        server.hangMsgSync = true
         reconnect(server.gateway)
-        val first = assertNotNull(server.gateway.latest.requestsTo("msg.sync").firstOrNull())
-        assertEquals(3L, first.bodyLong("fromSeq"))
+        val pages = server.gateway.latest.requestsTo("msg.sync")
+        assertEquals(2, pages.size)
+        assertEquals(3L, pages[0].bodyLong("fromSeq"))
+        assertEquals(500L, pages[0].bodyLong("limit"))
+        assertEquals(503L, pages[1].bodyLong("fromSeq"), "the next page starts after what was read")
         assertEquals(listOf(1L, 2L), received.map { it.seq })
 
-        server.emptyMorePages = false
+        // The socket dies with page 2 unanswered: the next run resumes from the mark, 502 — not 2,
+        // not 600.
+        server.hangMsgSync = false
+        server.holdConnSync = true
         reconnect(server.gateway)
-        val again = assertNotNull(server.gateway.latest.requestsTo("msg.sync").firstOrNull())
-        assertEquals(3L, again.bodyLong("fromSeq"), "the mark stayed below what was never read")
-        assertEquals((1L..10L).toList(), received.map { it.seq })
+        assertEquals(502L, client.deliveredSeq("c1"), "the mark crossed exactly the hidden span")
+        server.holdConnSync = false
+        val socket = server.gateway.latest
+        socket.deliver(server.resumeReply(socket.requestsTo("conn.sync").single()))
+        runCurrent()
+        val again = assertNotNull(socket.requestsTo("msg.sync").firstOrNull())
+        assertEquals(503L, again.bodyLong("fromSeq"))
+        assertEquals(listOf(1L, 2L) + (503L..600L).toList(), received.map { it.seq })
     }
 
     @Test
@@ -241,35 +258,48 @@ class NeverCommittedTest {
     @Test
     fun `a zero entry whose first live seq is not 1 still gets the whole range back, with no mark at all`() = runTest {
         // The snapshot holds `{ c1: 0 }` (an earlier process adopted it empty) and the first seq this
-        // process sees is 5, so the mark never starts — a record of 0 only lets seq 1 move it. The
-        // reconnect resets `delivered` to 0, so the live path does no gap detection, and 13 arriving
-        // while conn.sync is out pushes `delivered` to 13. The self-computed repair 1..13 must then
-        // hand over everything above the mark — read as 0 when there is none. Falling back to
-        // `delivered` there drops 1..12 as "already seen", the full window steps the mark to 13, and
-        // 1..4 and 6..12 are gone for good (the Dart probe: asked 1..12, handed over [5, 13]).
+        // process sees is 5, so the mark stays at its base of 0 — a record of 0 only lets seq 1 move
+        // it. The conversation is known, so 5 reveals a gap of 1..4 (CONTRACT.md §5.7) — and that
+        // live repair fails, so 5 is handed over with the mark still 0. The reconnect resets
+        // `delivered` to 0; 13 arriving while conn.sync is out reveals 1..12, whose live repair fails
+        // too, and is handed over with `delivered` at 13. The self-computed repair 1..13 must then
+        // hand over everything above the mark. Falling back to `delivered` there drops 1..12 as
+        // "already seen", the full window steps the mark to 13, and 1..4 and 6..12 are gone for good
+        // (the Dart probe: asked 1..12, handed over [5, 13]).
+        // (Until 2026-12-20 the live path did no gap check at `delivered` 0, so the two live repairs
+        // below did not happen; the resume repair and its judgement are unchanged.)
         val server = FakeServer()
         val store = RecordingCursorStore(ImCursorSnapshot(convSeqs = mapOf("c1" to 0L)))
         val client = newClient(server.gateway, store = store)
         val received = collectMessages(client)
         openClient(client, server.gateway)
 
+        server.failingWindows += 1L..4L
         server.gateway.latest.push(PushTarget.Message, messageJson("c1", 5))
         runCurrent()
+        val firstLive = assertNotNull(server.gateway.latest.requestsTo("msg.sync").singleOrNull())
+        assertEquals(1L, firstLive.bodyLong("fromSeq"), "adopted at 0 and known: 5 owes 1..4")
+        assertEquals(4L, firstLive.bodyLong("toSeq"))
         assertEquals(listOf(5L), received.map { it.seq })
 
         server.maxSeq["c1"] = 13
         server.holdConnSync = true
+        server.failingWindows += 1L..12L
         reconnect(server.gateway)
         val socket = server.gateway.latest
         val pending = assertNotNull(socket.requestsTo("conn.sync").singleOrNull())
+        assertEquals(0L, client.deliveredSeq("c1"))
         socket.push(PushTarget.Message, messageJson("c1", 13))
         runCurrent()
-        assertTrue(socket.requestsTo("msg.sync").isEmpty(), "delivered was 0: no live gap detection")
+        val live = assertNotNull(socket.requestsTo("msg.sync").singleOrNull())
+        assertEquals(1L, live.bodyLong("fromSeq"))
+        assertEquals(12L, live.bodyLong("toSeq"))
+        assertEquals(13L, client.deliveredSeq("c1"))
 
         server.holdConnSync = false
         socket.deliver(server.resumeReply(pending))
         runCurrent()
-        val repair = assertNotNull(socket.requestsTo("msg.sync").singleOrNull())
+        val repair = socket.requestsTo("msg.sync")[1]
         assertEquals(1L, repair.bodyLong("fromSeq"))
         assertEquals(13L, repair.bodyLong("toSeq"))
         assertEquals(listOf(5L, 13L) + (1L..13L).toList(), received.map { it.seq })
@@ -296,8 +326,11 @@ class NeverCommittedTest {
         server.maxSeq["c1"] = 502
         server.gaps["c1"] = 500
         reconnect(server.gateway)
+        // The skip committed 499; 500 was handed over and is the mark. The baseline is max(499, 500),
+        // so the self-computed range starts at 501 and beats the server's gapsFrom of 500 (CONTRACT.md
+        // §5.6 step 4). Until 2026-12-20 this asserted fromSeq 500 — 500 handed over a second time.
         val repair = assertNotNull(server.gateway.latest.requestsTo("msg.sync").singleOrNull())
-        assertEquals(500L, repair.bodyLong("fromSeq"))
+        assertEquals(501L, repair.bodyLong("fromSeq"))
         assertEquals(502L, repair.bodyLong("toSeq"))
         assertEquals(499L, client.committedSeq("c1"))
     }
@@ -356,7 +389,7 @@ class NeverCommittedTest {
         book.markDelivered("c1", 1)
         book.markDelivered("c1", 2)
         book.markDelivered("c1", 4)
-        book.resetDeliveredToCommitted()
+        book.resetDeliveredToBaseline()
 
         assertEquals(2L, book.deliveredOf("c1"))
         assertEquals(2L, book.receivedOf("c1"))
@@ -365,17 +398,22 @@ class NeverCommittedTest {
     }
 
     @Test
-    fun `a committed conversation still resets to committed`() {
+    fun `a committed conversation resets to the mark too, never past a hole`() {
+        // CONTRACT.md §5.2(2), rule A: the baseline is max(committed, mark) for every conversation.
+        // Until 2026-12-20 this case was "a committed conversation still resets to committed" and
+        // asserted 3 — everything handed over past the commit came again on every reconnect.
         val book = CursorBook()
         book.restore(ImCursorSnapshot(convSeqs = mapOf("c1" to 3L)))
 
         book.markDelivered("c1", 4)
         book.markDelivered("c1", 5)
+        book.markDelivered("c1", 7)
         assertEquals(5L, book.receivedOf("c1"))
-        book.resetDeliveredToCommitted()
+        book.resetDeliveredToBaseline()
 
-        assertEquals(3L, book.deliveredOf("c1"), "at-least-once redelivery past the commit is kept")
-        assertEquals(3L, book.baselineOf("c1"))
+        assertEquals(5L, book.deliveredOf("c1"), "the mark, not committed; not 7 — 6 is a hole")
+        assertEquals(5L, book.baselineOf("c1"))
+        assertEquals(3L, book.committedOf("c1"), "the reset moves nothing durable")
     }
 
     @Test
@@ -435,7 +473,11 @@ class NeverCommittedTest {
     }
 
     @Test
-    fun `a repair of a never-committed conversation is judged by the mark, a committed one by delivered`() {
+    fun `a repair of a never-committed conversation is judged by the mark, and a committed one by the mark too`() {
+        // CONTRACT.md §5.2(2), rule A: duplicates are judged against the mark for every
+        // conversation. Until 2026-12-20 a committed one kept the `delivered` test and this case
+        // asserted that 6 (inside the hole 5..8, below delivered 9) was a duplicate — the very seq
+        // the repair was asked for, dropped and then stepped over by the window.
         val book = CursorBook()
         book.restore(ImCursorSnapshot(convSeqs = mapOf("done" to 3L)))
 
@@ -446,7 +488,8 @@ class NeverCommittedTest {
 
         book.markDelivered("done", 4)
         book.markDelivered("done", 9)
-        assertFalse(book.takeRepaired("done", 6), "a committed conversation keeps the delivered test")
+        assertTrue(book.takeRepaired("done", 6), "below delivered but above the mark (4): handed over")
+        assertFalse(book.takeRepaired("done", 4), "inside the contiguous range: a duplicate")
         assertTrue(book.takeRepaired("done", 10))
     }
 
@@ -477,8 +520,11 @@ class NeverCommittedTest {
         /** `msg.sync` windows that fail with 1000, matched by exact `[fromSeq..toSeq]`. */
         val failingWindows = ArrayList<LongRange>()
 
-        /** Answer `msg.sync` with empty pages that say `hasMore`. */
-        var emptyMorePages = false
+        /** Answer this many `msg.sync` requests with an empty page that says `hasMore`. */
+        var emptyMorePages = 0
+
+        /** Leave `msg.sync` unanswered (after [emptyMorePages] are used up). */
+        var hangMsgSync = false
 
         /** Leave `conn.sync` unanswered; the test answers it with [resumeReply]. */
         var holdConnSync = false
@@ -499,7 +545,7 @@ class NeverCommittedTest {
             gaps = gaps.toMap(),
         )
 
-        private fun syncReply(request: JsonObject): JsonObject {
+        private fun syncReply(request: JsonObject): JsonObject? {
             val conversationId = request.bodyString("conversationId")
             val from = request.bodyLong("fromSeq")
             val to = request.bodyLong("toSeq")
@@ -507,7 +553,11 @@ class NeverCommittedTest {
             if (failingWindows.any { it.first == from && it.last == to }) {
                 return replyTo(request, JsonObject(emptyMap()), code = 1000)
             }
-            if (emptyMorePages) return syncPage(request, conversationId, emptyList(), hasMore = true, maxSeq = top)
+            if (emptyMorePages > 0) {
+                emptyMorePages -= 1
+                return syncPage(request, conversationId, emptyList(), hasMore = true, maxSeq = top)
+            }
+            if (hangMsgSync) return null
             val seqs = (from..minOf(to, top)).filter { it !in hidden }
             return syncPage(request, conversationId, seqs, maxSeq = top)
         }

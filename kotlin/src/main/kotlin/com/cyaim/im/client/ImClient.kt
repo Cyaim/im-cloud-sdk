@@ -12,6 +12,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,9 +60,11 @@ import kotlin.random.Random
  * reached a callback and not a database is exactly what a crash loses.
  *
  * So: you [commit] after your own write succeeds, the SDK reports committed seqs and nothing else,
- * and on every connect it resets delivered back down to committed so the redelivered messages
- * actually reach you instead of being dropped as duplicates by a cursor that was too far ahead.
- * **Delivery is at-least-once. Be idempotent on `messageId`.**
+ * and on every connect it resets delivered back down to `max(committed, what this process received
+ * contiguously)` so the repaired messages actually reach you instead of being dropped as duplicates
+ * by a cursor that was too far ahead — while what this process already handed you is not handed
+ * over again merely because the socket reconnected. A cold start replays everything above what you
+ * committed. **Delivery is at-least-once. Be idempotent on `messageId`.**
  *
  * 两个游标：delivered 是投递到应用的最高 seq（仅内存），committed 是应用声明已落库的最高 seq
  * （持久化，也是上报给 conn.sync 的那个）。只有一个游标必然出现静默丢消息：
@@ -114,17 +117,51 @@ public class ImClient(
         Dispatchers.Default + parentContext + supervisor + CoroutineName("im-client"),
     )
 
-    private val cursors = CursorBook()
+    // A held commit that lands because the mark caught up with it is written like any other commit.
+    private val cursors: CursorBook = CursorBook(onCommitMoved = { writer.schedule() })
     private val inboxes = ConcurrentHashMap<String, Channel<InboxCommand>>()
 
-    private val writer = CursorWriter(
+    private val _errors = MutableSharedFlow<ImException>(replay = 0, extraBufferCapacity = 64)
+
+    /**
+     * Failures the SDK hit on its own, with nobody's call to throw them from — a cursor store write
+     * that failed (CONTRACT.md §5.5: retried on a timer, and reported every time), and a gap repair
+     * still failing once its same-connection retry has backed off to 30 s (§5.10: reported once per
+     * retry). Hot and without replay; a failure emitted while nothing collects is dropped from the
+     * flow but still logged through [ImOptions.logger].
+     *
+     * SDK 自己遇到、没有调用方可抛的失败：游标存储写失败（每次都报，且会自己重试）、同连接补洞重试退避到 30 秒仍失败（每条重试报一次）。
+     */
+    public val errors: SharedFlow<ImException> = _errors.asSharedFlow()
+
+    private val writer: CursorWriter = CursorWriter(
         store = cursorStore,
         scope = scope,
         storeContext = cursorStoreContext,
         flushInterval = options.cursorFlushInterval,
         logger = logger,
         snapshot = { cursors.snapshot(options.cursorScope().key) },
+        onWriteFailed = { failure -> _errors.tryEmit(failure) },
     )
+
+    /**
+     * Failed repairs waiting to be retried on this connection, one per conversation (CONTRACT.md
+     * §5.10). Dropped whenever the connection leaves `Open`: the next run's reset and listing take
+     * over, and a retry from an old socket firing on a new one would race that run's own repair.
+     * Guarded by itself.
+     */
+    private val repairRetries = HashMap<String, RepairRetry>()
+
+    /** The last `msg.sync` failure per conversation, for the retry's one report at the ceiling. */
+    private val lastRepairError = ConcurrentHashMap<String, Throwable>()
+
+    /**
+     * The jitter source of the same-connection repair retry. **Internal**: not on [ImOptions] — the
+     * retry runs on the client's coroutines, so tests drive it with the test scheduler's virtual
+     * time and pin only the draw here; an integrator able to swap it could not switch the retry off,
+     * but has no reason to see it either.
+     */
+    internal var repairRandom: Random = Random.Default
 
     private val loadLock = Mutex()
 
@@ -332,18 +369,56 @@ public class ImClient(
         /** A message off the wire, to be gap-checked and delivered. */
         data class Arrived(val message: ImMessage) : InboxCommand
 
-        /** Backfill an inclusive range, then deliver it in order. */
-        data class Repair(val fromSeq: Long, val toSeq: Long) : InboxCommand
-
         /**
-         * First sight of a conversation on `conn.sync`: take the server's position for both
-         * cursors rather than replaying a history no UI has ever shown. [done] is completed once
-         * the adoption is durable, because the run must not request another page before then.
+         * Backfill an inclusive range, then deliver it in order. [outcome] is completed with what
+         * the repair came to — the resume run needs it (§5.6 steps 8–9); a command that threw in
+         * the inbox completes it with [RepairOutcome.Retry], i.e. "not settled".
          */
-        data class Adopt(val seq: Long, val done: CompletableDeferred<Unit>) : InboxCommand
+        data class Repair(
+            val fromSeq: Long,
+            val toSeq: Long,
+            val outcome: CompletableDeferred<RepairOutcome>? = null,
+        ) : InboxCommand
 
         /** Our own send landed at this seq. Moves `delivered` only — see [commit]. */
         data class Sent(val seq: Long) : InboxCommand
+
+        /** A same-connection retry's timer fired (§5.10); runs on the queue like any repair. */
+        class RetryRepair(val entry: RepairRetry) : InboxCommand
+    }
+
+    /**
+     * What a repair came to — three outcomes, not two (CONTRACT.md §5.6 step 9, §5.10):
+     *
+     * - [Settled] — the server answered the window in full, the range was declined as oversized,
+     *   or the server refused it with a terminal code (handled exactly as oversized). Nothing owed.
+     * - [Retry] — a retryable code (`1000`/`1003`/`1004`/`1005`) or a transport failure. Not
+     *   settled; retried on this connection with backoff.
+     * - [Held] — a code in [RepairHeldCodes]. Not settled and **not** retried on this connection:
+     *   the next `conn.sync` run takes it over.
+     *
+     * 补洞三种结果：settled（答完整 / 超限放弃 / 终局错误码按超限处理）、retry（可重试或传输失败，同连接退避重试）、
+     * held（1100–1102、1201、2101、2102：既不算 settled，也不在本连接重试，交给下一轮）。
+     */
+    internal enum class RepairOutcome { Settled, Retry, Held }
+
+    /** One conversation's pending same-connection retry. Mutated under [repairRetries]. */
+    internal class RepairRetry(
+        /** 1-based number of the retry this entry will run next. */
+        var attempt: Int,
+        /** Highest `toSeq` of the failed repairs folded into this entry. */
+        var toSeq: Long,
+        /** The connection session it belongs to ([ImConnection.sessionEpoch]); never outlives it. */
+        val epoch: Long,
+        /** The most recent failure, for the one report at the backoff ceiling. */
+        var lastError: Throwable?,
+    ) {
+        /** Pending timer, or null while the retry waits in (or runs on) the conversation's queue. */
+        @Volatile
+        var timer: Job? = null
+
+        /** Whether this entry has reported reaching the 30 s ceiling — once per entry, not every 30 s. */
+        var reportedCeiling: Boolean = false
     }
 
     init {
@@ -376,7 +451,13 @@ public class ImClient(
         // where it was, which is the whole point of §5.6 step 8.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             connection.state.collectLatest { state ->
-                if (state != ConnectionState.Open) return@collectLatest
+                if (state != ConnectionState.Open) {
+                    // The socket a pending retry was for is gone. The next run resets to the
+                    // baseline and lists the conversation again (conversationCursor did not move —
+                    // §5.6 step 9), so it takes over.
+                    dropRepairRetries()
+                    return@collectLatest
+                }
                 try {
                     coroutineScope {
                         // Push registration runs alongside the resume rather than in front of it:
@@ -451,6 +532,12 @@ public class ImClient(
 
     /** Terminal: flushes cursors, stops the socket, the reconnect loop and every inbox. Not reusable. */
     override fun close() {
+        dropRepairRetries()
+        // A closed client retries no cursor write (CONTRACT.md §5.5): its late write would overwrite
+        // what a newer client on the same store has written since, or put cursors back into a
+        // store the application cleared on logout. The one write below is still attempted, and a
+        // failure of it still reaches [errors].
+        writer.dispose()
         connection.close()
         // Blocking, on the caller's thread, and deliberately: the scope is about to be cancelled,
         // so there is nowhere to put an asynchronous write, and this is the one path where the
@@ -490,6 +577,15 @@ public class ImClient(
      *
      * seq ≤ 0 一律忽略：seq 0 的东西从来没有存储过；否则「存什么就 commit 什么」的应用会把聊天室登记成会话，
      * 每次 conn.sync 都带上它。
+     *
+     * A commit never carries the stored cursor over a hole (CONTRACT.md §5.2(4)): one above what
+     * this process received contiguously is held, and lands when the hole below it has been
+     * repaired. For a conversation the SDK has no record of at all (no stored entry, nothing
+     * received — say, before the first [connect]) the commit establishes the position, and the next
+     * run repairs from above it. The store is read first, so a commit made before [connect] never
+     * writes a snapshot that lacks the other conversations.
+     *
+     * 提交不越过洞：高于连续已收到位置的提交先挂起，洞补上后整笔落下；没有任何记录的会话（例如连接前）commit 直接确立位置。
      */
     public suspend fun commit(conversationId: String, seq: Long) {
         if (seq <= 0L) return
@@ -502,6 +598,26 @@ public class ImClient(
         ensureCursorsLoaded()
         return cursors.committedOf(conversationId)
     }
+
+    /**
+     * Highest seq handed to this process. Memory only; resets on every connect to
+     * `max(committedSeq, what this process received contiguously)` (CONTRACT.md §5.2(2)). Internal:
+     * the tests read it, the application has [messages].
+     */
+    internal fun deliveredSeq(conversationId: String): Long = cursors.deliveredOf(conversationId)
+
+    /** The `conversationCursor` held in memory (§5.6 step 8). For tests. */
+    internal val conversationCursor: Long get() = cursors.conversationCursor
+
+    /** A commit held above the mark (§5.2(4)), or 0. For tests. */
+    internal fun pendingCommitSeq(conversationId: String): Long = cursors.pendingCommitOf(conversationId)
+
+    /** Same-connection repair retries whose timer is still pending (§5.10). For tests. */
+    internal val pendingRepairRetries: Int
+        get() = synchronized(repairRetries) { repairRetries.values.count { it.timer?.isActive == true } }
+
+    /** Whether the cursor writer has a debounce or write-retry timer pending (§5.5). For tests. */
+    internal val cursorWriteTimerPending: Boolean get() = writer.timerPending
 
     /**
      * Writes any debounced commits out now.
@@ -601,6 +717,10 @@ public class ImClient(
             scope.launch {
                 for (command in channel) {
                     try {
+                        // Nothing touches a cursor before the store has been read (CONTRACT.md
+                        // §5.2(4)): a first-sight adoption made earlier would be written as a
+                        // snapshot holding only that conversation, or wiped by the load.
+                        ensureCursorsLoaded()
                         handle(id, command)
                     } catch (cancellation: CancellationException) {
                         throw cancellation
@@ -609,7 +729,8 @@ public class ImClient(
                         // it; the next arrival re-detects any gap it left behind.
                         logger.warn("inbox for conversation $id failed to handle a command", failure)
                     } finally {
-                        if (command is InboxCommand.Adopt) command.done.complete(Unit)
+                        // Not settled unless the repair said so.
+                        if (command is InboxCommand.Repair) command.outcome?.complete(RepairOutcome.Retry)
                     }
                 }
             }
@@ -619,13 +740,16 @@ public class ImClient(
     private suspend fun handle(conversationId: String, command: InboxCommand) {
         when (command) {
             is InboxCommand.Arrived -> deliver(conversationId, command.message)
-            is InboxCommand.Repair -> repair(conversationId, command.fromSeq, command.toSeq)
-            is InboxCommand.Adopt -> adopt(conversationId, command.seq)
-            is InboxCommand.Sent -> sent(conversationId, command.seq)
+            is InboxCommand.Repair -> {
+                val outcome = repair(conversationId, command.fromSeq, command.toSeq)
+                command.outcome?.complete(outcome)
+            }
+            is InboxCommand.Sent -> advanceTo(conversationId, command.seq)
+            is InboxCommand.RetryRepair -> runRepairRetry(conversationId, command.entry)
         }
     }
 
-    /** CONTRACT.md §5.7, in order. */
+    /** CONTRACT.md §5.7, in order. Shares [advanceTo] with the acknowledgement of our own send. */
     private suspend fun deliver(conversationId: String, message: ImMessage) {
         // seq 0 means the message was never persisted (typing, presence, chat-room traffic):
         // deliver it straight through and never let it touch a cursor.
@@ -634,27 +758,55 @@ public class ImClient(
             return
         }
 
-        val delivered = cursors.deliveredOf(conversationId)
-
-        // Already seen. Duplicates are routine after a reconnect replay and must be silent.
-        if (message.seq <= delivered) return
-
-        if (delivered > 0L && message.seq > delivered + 1L) {
-            // A gap. Repair it before delivering this message, so the application never sees a
-            // conversation jump forward and then fill in behind it.
-            repair(conversationId, delivered + 1L, message.seq - 1L)
-        }
-
-        if (message.seq > cursors.deliveredOf(conversationId)) {
-            cursors.markDelivered(conversationId, message.seq)
-            _messages.emit(message)
-        }
+        if (advanceTo(conversationId, message.seq)) _messages.emit(message)
     }
 
     /**
-     * Fetches `[fromSeq, toSeq]` and delivers it in order. Only ever called from an inbox, which
-     * is what stops two repairs for one conversation from running at once and holds later live
-     * messages behind this one.
+     * Brings a conversation up to a seq learned live — a pushed message, or the acknowledgement of
+     * this device's own send — and says whether that seq is new. One implementation for both, so the
+     * two cannot drift (CONTRACT.md §5.5, §5.7):
+     *
+     * - **First sight** (no snapshot entry, nothing received by this process): adopt at `seq − 1`
+     *   and flush that write **before** anything is handed over (rule B). Without the entry the next
+     *   cold start adopts a newer `maxSeq` and drops whatever landed while the process was away. Not
+     *   done while the store is frozen (§5.8) — then the seq simply starts the mark.
+     * - **Known, and above `delivered + 1`**: repair the hole first, deliver it, then advance. That
+     *   holds for an own-send acknowledgement as much as for a pushed message: advancing first would
+     *   make the next live message look contiguous, and nothing on this connection would ask for the
+     *   hole. "Known" is not "`delivered > 0`" — a conversation adopted at 0 whose first live seq is 3
+     *   owes 1 and 2.
+     *
+     * 实时首见：先按 seq−1 采纳并刷盘，再交出；已知会话跳号（推送的消息或自己发送的回执都一样）：先补下面的洞，再推进。
+     */
+    private suspend fun advanceTo(conversationId: String, seq: Long): Boolean {
+        if (cursors.adoptIfUnknown(conversationId, seq - 1)) {
+            writer.markDirty()
+            writer.flushNow()
+        }
+
+        val delivered = cursors.deliveredOf(conversationId)
+
+        // Already seen. Duplicates are routine after a reconnect replay and must be silent.
+        if (seq <= delivered) return false
+
+        if (cursors.isKnown(conversationId) && seq > delivered + 1L) {
+            // A gap. Whatever the outcome, this message is handed over: a failed repair is retried on
+            // this connection (§5.10) and the mark — not `delivered` — keeps the hole owed (§5.2(2)).
+            repair(conversationId, delivered + 1L, seq - 1L)
+
+            // The repair may have skipped past this message (an oversized gap moves the cursor to the
+            // far end), in which case it is now a duplicate.
+            if (seq <= cursors.deliveredOf(conversationId)) return false
+        }
+
+        cursors.markDelivered(conversationId, seq)
+        return true
+    }
+
+    /**
+     * Fetches `[fromSeq, toSeq]` and delivers it in order, and says what it came to
+     * ([RepairOutcome]). Only ever called from an inbox, which is what stops two repairs for one
+     * conversation from running at once and holds later live messages behind this one.
      *
      * The loop is not optional. `msg.sync` clamps its limit to 500 server-side and reports
      * `hasMore`, so a 900-seq range asked for in one call silently returns 500 and an SDK that
@@ -666,13 +818,13 @@ public class ImClient(
      * 补洞必须循环：服务端把 limit 夹到 500 并用 hasMore 告知还有剩余，
      * 而 hasMore 是在过滤本用户不可见消息之前算的，所以"这一页很短"不代表拉完了。
      */
-    private suspend fun repair(conversationId: String, fromSeq: Long, toSeq: Long) {
+    private suspend fun repairRange(conversationId: String, fromSeq: Long, toSeq: Long): RepairOutcome {
         val span = toSeq - fromSeq + 1
-        if (span <= 0) return
+        if (span <= 0) return RepairOutcome.Settled
 
         if (span > options.maxAutoRepairSeq) {
             skipForward(conversationId, toSeq, span)
-            return
+            return RepairOutcome.Settled
         }
 
         // One iteration per full page, plus slack for pages the server shortened by hiding rows.
@@ -687,34 +839,37 @@ public class ImClient(
                 // and tell the application to reload.
                 logger.warn("repair of $conversationId [$fromSeq..$toSeq] exceeded $cap pages; reloading instead")
                 skipForward(conversationId, toSeq, span)
-                return
+                return RepairOutcome.Settled
             }
 
+            // The server clamps to 500 whatever we ask, so asking for more is asking for silence.
+            val limit = minOf(toSeq - cursor + 1, MsgSyncMaxLimit)
             val page = try {
                 msg.sync(
                     SyncMessagesRequest(
                         conversationId = conversationId,
                         fromSeq = cursor,
                         toSeq = toSeq,
-                        limit = minOf(toSeq - cursor + 1, MsgSyncMaxLimit).toInt(),
+                        limit = limit.toInt(),
                         ascending = true,
                     ),
                 )
             } catch (cancellation: CancellationException) {
                 throw cancellation
             } catch (failure: Throwable) {
-                // The repair failed; the caller still delivers what arrived rather than stalling
-                // the conversation. The next message detects the gap again and retries. Cursors
-                // are untouched, so nothing is lost by giving up here.
-                logger.warn("repair of $conversationId [$cursor..$toSeq] failed", failure)
-                return
+                // Leave the gap rather than stalling the conversation — but say what kind of
+                // failure it was. Pages already handed over stay handed over; the mark kept them
+                // contiguous or did not move.
+                return classifyRepairFailure(conversationId, cursor, toSeq, failure)
             }
 
+            var highest = 0L
             for (message in page.messages.sortedBy { it.seq }) {
-                // For a conversation never committed the duplicate test is the contiguous received
-                // mark as well as `delivered` — see [CursorBook.takeRepaired]. Judged against
-                // `delivered` alone, a hole the live path stepped past would be dropped here as
-                // "already seen" and the window mark below would then step over it for good.
+                if (message.seq > highest) highest = message.seq
+                // Judged against the contiguous received mark, never `delivered`, for every
+                // conversation — see [CursorBook.takeRepaired]. Judged against `delivered`, a hole
+                // the live path stepped past would be dropped here as "already seen" and the window
+                // mark below would then step over it for good.
                 if (cursors.takeRepaired(conversationId, message.seq)) {
                     _messages.emit(message)
                 }
@@ -725,24 +880,194 @@ public class ImClient(
                 // hidden from this user, not missing, so the contiguous received mark may step over
                 // them. Without this a hidden seq is re-requested on every reconnect.
                 cursors.markRangeReceived(conversationId, cursor, toSeq)
-                return
+                return RepairOutcome.Settled
             }
 
-            val highest = page.messages.maxOfOrNull { it.seq }
-            val next = (highest ?: page.maxSeq) + 1
-            if (next <= cursor) {
-                // hasMore with nothing above where we already are. Retrying the identical window
-                // would loop; leave it for the next gap detection, which has fresh information.
-                logger.warn("repair of $conversationId made no progress at seq $cursor; giving up for now")
+            if (highest == 0L) {
+                // Every row of the page was hidden from this user, and there is more. The server sets
+                // `hasMore` only when the raw window held `limit` rows (`Count >= limit`), ascending
+                // from `cursor` with unique seqs — so every seq in `[cursor, cursor + limit - 1]` that
+                // exists was in it and is hidden: nothing there is owed, and the next page starts
+                // right after it (CONTRACT.md §5.9). Jumping to `page.maxSeq + 1` instead, as this
+                // did until 2026-12-20, ended the loop and skipped the rest of the range for good.
+                // 整页隐藏且 hasMore：[cursor, cursor+limit−1] 里存在的都在原始窗口里、都被隐藏，从 cursor+limit 续翻。
+                cursors.markRangeReceived(conversationId, cursor, cursor + limit - 1)
+                cursor += limit
+                continue
+            }
+
+            if (highest < cursor) {
+                // No forward progress: `hasMore` is true but the page told us nothing new. Same
+                // treatment as the iteration cap.
+                logger.warn("repair of $conversationId made no progress at seq $cursor; reloading instead")
+                skipForward(conversationId, toSeq, span)
+                return RepairOutcome.Settled
+            }
+
+            cursors.markRangeReceived(conversationId, cursor, highest)
+            cursor = highest + 1
+        }
+
+        // `hasMore` on a page that already reached `toSeq`: the window has been read to its end.
+        return RepairOutcome.Settled
+    }
+
+    /**
+     * The three-way split of a failed `msg.sync` (CONTRACT.md §5.6 step 9, §5.10, §7.3–7.4).
+     *
+     * - [RepairHeldCodes] (`1100`–`1102`, `1201`, `2101`, `2102`) → [RepairOutcome.Held]: not
+     *   settled, not retried here. Checked first: `1201`, `2101` and `2102` are terminal for a
+     *   business call, but the application comes back and the messages are still on the server.
+     * - `isRetryable`, or no error code at all (the transport failed) → [RepairOutcome.Retry].
+     * - anything else is terminal → exactly the oversized treatment: both cursors and the mark to
+     *   `toSeq`, commit, `conversationNeedsReload` → [RepairOutcome.Settled]. Otherwise one
+     *   conversation the user was removed from would hold `conversationCursor` back for ever.
+     *
+     * held 码（1100–1102、1201、2101、2102）：不 settle、不在本连接重试；可重试或无错误码（传输失败）：重试；其余终局码：按超限处理并 settle。
+     */
+    private suspend fun classifyRepairFailure(
+        conversationId: String,
+        fromSeq: Long,
+        toSeq: Long,
+        failure: Throwable,
+    ): RepairOutcome {
+        val code = (failure as? ImException)?.code
+        val range = "$conversationId [$fromSeq..$toSeq]"
+
+        lastRepairError[conversationId] = failure
+
+        if (code != null && code in RepairHeldCodes) {
+            logger.warn("repair of $range refused with $code; left for the next conn.sync run", failure)
+            return RepairOutcome.Held
+        }
+
+        if (code == null || ImErrorCode.isRetryable(code)) {
+            logger.warn("repair of $range failed${code?.let { " with $it" } ?: ""}; retrying on this connection", failure)
+            return RepairOutcome.Retry
+        }
+
+        logger.warn("repair of $range refused with terminal $code; skipped as oversized", failure)
+        skipForward(conversationId, toSeq, toSeq - fromSeq + 1)
+        return RepairOutcome.Settled
+    }
+
+    /**
+     * [repairRange], plus the same-connection retry when it failed retryably (CONTRACT.md §5.10).
+     * Every repair goes through here — live gap, own-send acknowledgement, resume run — so the three
+     * cannot differ in what happens after a failure. Called from inside the conversation's inbox.
+     */
+    private suspend fun repair(conversationId: String, fromSeq: Long, toSeq: Long): RepairOutcome {
+        val epoch = connection.sessionEpoch
+        val outcome = repairRange(conversationId, fromSeq, toSeq)
+        if (outcome == RepairOutcome.Retry) scheduleRepairRetry(conversationId, toSeq, epoch)
+        return outcome
+    }
+
+    /**
+     * Arms (or widens) the conversation's retry. One entry per conversation: a second failure while
+     * one is pending only raises its `toSeq`, so two failed repairs cost one retry request, and the
+     * schedule is not pushed back by the second failure.
+     */
+    private fun scheduleRepairRetry(conversationId: String, toSeq: Long, epoch: Long) {
+        // A repair that failed because its socket went away belongs to that socket. The next run
+        // takes over; a retry armed now would fire on a connection that never saw the failure.
+        if (epoch != connection.sessionEpoch || connection.state.value != ConnectionState.Open) return
+
+        synchronized(repairRetries) {
+            val existing = repairRetries[conversationId]
+            if (existing != null && existing.epoch == epoch) {
+                existing.toSeq = maxOf(existing.toSeq, toSeq)
                 return
             }
-            // Only a page that returned something says how far it read. An all-hidden page falls
-            // back to `page.maxSeq`, the conversation's maximum — not how far this page scanned — so
-            // it may not move the received mark; at worst the next reconnect repairs that stretch
-            // once more.
-            if (highest != null && highest > 0) cursors.markRangeReceived(conversationId, cursor, highest)
-            cursor = next
+            existing?.timer?.cancel()
+
+            val entry = RepairRetry(attempt = 1, toSeq = toSeq, epoch = epoch, lastError = lastRepairError[conversationId])
+            repairRetries[conversationId] = entry
+            armRepairRetry(conversationId, entry)
         }
+    }
+
+    private fun armRepairRetry(conversationId: String, entry: RepairRetry) {
+        // No cap on attempts (§5.10): the retry ends when it settles or the socket goes. But once the
+        // backoff reaches its 30 s ceiling the integrator hears about it — once per entry, not every
+        // 30 s — because "this conversation cannot be repaired" is otherwise invisible to it.
+        // 不设次数上限；退避到达 30 秒上限时经 errors 报一次（每条重试一次）。
+        if (!entry.reportedCeiling && Backoff.repairRetryBaseMillis(entry.attempt) >= Backoff.REPAIR_RETRY_MAX_MS) {
+            entry.reportedCeiling = true
+            val cause = entry.lastError
+            val code = (cause as? ImException)?.code ?: ImErrorCode.InternalError
+            val failure = ImException(
+                code = code,
+                message = "gap repair of $conversationId up to seq ${entry.toSeq} still failing after " +
+                    "${entry.attempt} attempts (${cause?.message ?: "unknown failure"}); retrying every " +
+                    "${Backoff.REPAIR_RETRY_MAX_MS / 1000} s on this connection",
+                target = "msg.sync",
+                cause = cause,
+            )
+            logger.warn(failure.message ?: "gap repair still failing", cause)
+            _errors.tryEmit(failure)
+        }
+        val wait = Backoff.repairRetryDelay(entry.attempt, repairRandom)
+        entry.timer = scope.launch {
+            delay(wait)
+            entry.timer = null
+            inboxFor(conversationId).send(InboxCommand.RetryRepair(entry))
+        }
+    }
+
+    /**
+     * The retry itself, on the conversation's inbox (so never concurrently with another repair of
+     * it). The range is taken **now**: `[mark + 1, max(delivered, toSeq)]` — a live message that
+     * moved `delivered` meanwhile widens it, and the `toSeq` term reaches a hole a resume run failed
+     * on, which lies entirely above the just-reset `delivered`.
+     */
+    private suspend fun runRepairRetry(conversationId: String, entry: RepairRetry) {
+        if (!isLiveRetry(conversationId, entry)) return
+
+        val mark = cursors.markOf(conversationId)
+        if (mark == null) {
+            synchronized(repairRetries) { if (repairRetries[conversationId] === entry) repairRetries.remove(conversationId) }
+            return
+        }
+
+        val fromSeq = mark + 1
+        val toSeq = maxOf(cursors.deliveredOf(conversationId), entry.toSeq)
+        // Empty: something else (a live repair, a wider window) closed the hole meanwhile.
+        val outcome = if (toSeq < fromSeq) RepairOutcome.Settled else repairRange(conversationId, fromSeq, toSeq)
+
+        // Dropped while the request was out (socket closed, close()): the next run owns it now.
+        if (!isLiveRetry(conversationId, entry)) return
+
+        if (outcome == RepairOutcome.Retry) {
+            synchronized(repairRetries) {
+                if (repairRetries[conversationId] !== entry) return
+                entry.lastError = lastRepairError[conversationId]
+                entry.attempt += 1
+                armRepairRetry(conversationId, entry)
+            }
+            return
+        }
+
+        // Settled, or held for re-authentication / re-enabling: either way not retried on this socket.
+        synchronized(repairRetries) { if (repairRetries[conversationId] === entry) repairRetries.remove(conversationId) }
+        lastRepairError.remove(conversationId)
+    }
+
+    private fun isLiveRetry(conversationId: String, entry: RepairRetry): Boolean =
+        synchronized(repairRetries) { repairRetries[conversationId] === entry } &&
+            entry.epoch == connection.sessionEpoch &&
+            connection.state.value == ConnectionState.Open
+
+    /** Cancels every pending retry and its timer. On leaving `Open`, and on [close] / [logout]. */
+    private fun dropRepairRetries() {
+        synchronized(repairRetries) {
+            for (entry in repairRetries.values) {
+                entry.timer?.cancel()
+                entry.timer = null
+            }
+            repairRetries.clear()
+        }
+        lastRepairError.clear()
     }
 
     /**
@@ -760,69 +1085,40 @@ public class ImClient(
     }
 
     /**
-     * First sight of a conversation: take the server's position for both cursors rather than
-     * replaying a history that no UI has ever shown.
-     *
-     * The `delivered > 0` guard is the case where this is not really first sight — a live message
-     * arrived for this conversation before `conn.sync` returned — and there the honest answer is a
-     * repair, not a skip.
-     *
-     * **The store write is not debounced.** If an adoption is lost, the next cold start sees no
-     * entry, adopts a *newer* `maxSeq`, and silently drops everything in between: the original bug,
-     * re-created by the optimisation.
-     */
-    private suspend fun adopt(conversationId: String, seq: Long) {
-        val delivered = cursors.deliveredOf(conversationId)
-        if (delivered > 0L && seq > delivered + 1L) {
-            repair(conversationId, delivered + 1L, seq - 1L)
-        }
-        // Both cursors, and the received mark: everything up to the adopted position is the
-        // contiguous base from here. An adoption at 0 leaves a mark of 0, so seq 1 is still owed.
-        cursors.adopt(conversationId, seq)
-        writer.markDirty()
-        writer.flushNow()
-    }
-
-    /** Our own send landed. Moves `delivered`; committing is the application's call. */
-    private suspend fun sent(conversationId: String, seq: Long) {
-        val delivered = cursors.deliveredOf(conversationId)
-        if (delivered > 0L && seq > delivered + 1L) {
-            repair(conversationId, delivered + 1L, seq - 1L)
-        }
-        cursors.markDelivered(conversationId, seq)
-    }
-
-    /**
      * Runs after every (re)connect: asks the server what changed while we were away and repairs
      * each conversation whose seq has moved past ours.
      *
-     * The server does the diffing. A cold device that has been offline for a week cannot usefully
-     * work out what it missed by pulling the whole conversation list and comparing.
+     * Three things here are easy to get wrong and are silent when you do:
      *
-     * Two things here are easy to get wrong and are silent when you do:
-     *
+     * - **The reset.** `delivered := max(committed, mark)` first, for every conversation, or the
+     *   repair we are about to ask for is dropped as duplicate by the very cursor that was too far
+     *   ahead — and not back to `committed`, or what was handed over is handed over again.
      * - **It pages.** `conn.sync` returns at most 200 conversations at a time. A user with more
      *   than that gets gaps reported only for the first page unless the client keeps asking.
-     * - **`conversationCursor` moves only when the whole run finished.** The list is sorted by
-     *   `updatedAt` descending, so page 1 holds the newest timestamp: a client that takes the
-     *   maximum from page 1 and stops has pushed the cursor past every conversation on pages
-     *   2…N, and the server filters on `updatedAt > conversationCursor` and will never return
-     *   them again. Re-reading a page is free; skipping one is permanent.
+     * - **`conversationCursor` moves only when the whole run finished, and every repair it started
+     *   settled.** The list is sorted by `updatedAt` descending, so page 1 holds the newest
+     *   timestamp: a client that takes the maximum from page 1 and stops has pushed the cursor past
+     *   every conversation on pages 2…N, and the server filters on `updatedAt > conversationCursor`
+     *   and will never return them again. Re-reading a page is free; skipping one is permanent.
      *
      * 分页与游标推进的时机都会静默出错：会话列表按 updatedAt 倒序，只取第 1 页的最大值就等于
      * 把游标推过了第 2…N 页的全部会话，服务端从此不会再返回它们。重读一页是免费的，跳过一页是永久的。
+     * 本轮发起的补洞有一个没 settle，conversationCursor 就不动。
      */
     private suspend fun resume() {
         ensureCursorsLoaded()
 
-        // §5.2 rule 2. Without this the repaired messages are dropped as duplicates by the very
-        // cursor that was too far ahead, and the repair delivers nothing at all.
-        cursors.resetDeliveredToCommitted()
+        // §5.2 rule 2, rule A. Without this the repaired messages are dropped as duplicates by the
+        // very cursor that was too far ahead, and the repair delivers nothing at all.
+        cursors.resetDeliveredToBaseline()
 
         var cursor: String? = null
         var newestUpdatedAt = 0L
         var pages = 0
         var completed = false
+        // Rule C (§5.6 steps 8–9): one repair of this run that did not settle keeps
+        // `conversationCursor` where it was, so the next run lists that conversation again.
+        val outcomes = ArrayList<CompletableDeferred<RepairOutcome>>()
 
         while (true) {
             // Everything committed so far — adoptions included — is on disk before we ask again.
@@ -846,57 +1142,55 @@ public class ImClient(
             }
 
             val maxSeqByConversation = page.conversations.associate { it.conversationId to it.maxSeq }
-            val adoptions = ArrayList<CompletableDeferred<Unit>>()
             val repairs = LinkedHashMap<String, Long>()
-            val toAdopt = ArrayList<ConversationView>()
+            var adopted = false
 
-            // One decision per conversation, read once: first sight is adopted; known but never
-            // committed gets a self-computed range. Reading `isKnown` twice could see a live message
-            // land in between and leave the conversation neither adopted nor repaired.
-            // Not while the store is frozen: then the SDK moves nothing by itself (§5.8).
+            // One decision per conversation, made atomically: first sight is adopted right here
+            // (check-and-set under the book's lock, so a live first sight in the conversation's own
+            // inbox cannot adopt it a second time); every known conversation gets a self-computed
+            // range from its baseline. Not while the store is frozen: then the SDK moves nothing by
+            // itself (§5.8).
             for (conversation in page.conversations) {
                 newestUpdatedAt = maxOf(newestUpdatedAt, conversation.updatedAt)
                 if (cursors.frozen) continue
                 val conversationId = conversation.conversationId
-                if (!cursors.isKnown(conversationId)) {
-                    toAdopt += conversation
-                } else if (cursors.committedOf(conversationId) <= 0L) {
-                    // Known, but never committed. `ConnController.Sync` only reports a gap for a
-                    // `convSeqs` position above zero, so for this one no `gapsFrom` entry will ever
-                    // come: the range is ours to compute, from what this process received
-                    // contiguously (CONTRACT.md §5.6 step 3). Computed here rather than in the inbox;
-                    // that is safe because the repair judges duplicates against the received mark,
-                    // so a live message that moves the mark meanwhile only makes part of the window
-                    // a duplicate.
-                    val from = cursors.baselineOf(conversationId) + 1
-                    if (conversation.maxSeq >= from) repairs[conversationId] = from
+                if (cursors.adoptIfUnknown(conversationId, conversation.maxSeq)) {
+                    adopted = true
+                } else {
+                    // Known: the range is ours to compute, from the baseline (§5.6 step 3, rule A).
+                    // `ConnController.Sync` diffs against `convSeqs` — `committed` — and only for a
+                    // position above zero, so its `gapsFrom` is absent for a never-committed
+                    // conversation and too low for one this process has received past its commit.
+                    // Recorded even when it is empty, so that a `gapsFrom` entry below the baseline
+                    // cannot win in step 4. Safe to compute here rather than in the inbox: the repair
+                    // judges duplicates against the mark, so a live message that moves the mark
+                    // meanwhile only makes part of the window a duplicate.
+                    // 已知会话一律自算起点 baseline+1；空区间也记下，免得服务端那个更低的 gapsFrom 顶上来。
+                    repairs[conversationId] = cursors.baselineOf(conversationId) + 1
                 }
             }
 
-            // For everything that has committed, the server already worked out which conversations
-            // we are behind on. For the same conversation the self-computed range wins (§5.6 step 4).
+            // Adoptions are durable before anything else happens on this page — and before the next
+            // page is asked for. A lost adoption write recreates the original bug.
+            if (adopted) {
+                writer.markDirty()
+                writer.flushNow()
+            }
+
+            // Step 4: merge with the server's `gapsFrom`; for the same conversation the
+            // self-computed `fromSeq` wins.
             for ((conversationId, fromSeq) in page.gapsFrom) repairs.putIfAbsent(conversationId, fromSeq)
 
-            // Repairs are queued before adoptions. Against the real server the two sets are
-            // disjoint — a gap is only ever reported for a conversation we put in `convSeqs`, so
-            // it is by definition not first sight — but if they ever overlap, an adoption that ran
-            // first would set the cursor to `maxSeq` and the backfill behind it would deliver
-            // nothing at all. The inbox is FIFO, so queue order is execution order.
+            // Repairs are not waited on page by page — they are the slow part and each
+            // conversation's inbox already serialises it — but every outcome is collected, and the
+            // run reads them all before deciding whether `conversationCursor` may move.
             for ((conversationId, fromSeq) in repairs) {
                 val toSeq = maxSeqByConversation[conversationId] ?: continue
-                if (toSeq - fromSeq + 1 <= 0) continue
-                inboxFor(conversationId).send(InboxCommand.Repair(fromSeq, toSeq))
+                if (toSeq - fromSeq + 1 <= 0) continue // step 4: nothing owed
+                val outcome = CompletableDeferred<RepairOutcome>()
+                outcomes += outcome
+                inboxFor(conversationId).send(InboxCommand.Repair(fromSeq, toSeq, outcome))
             }
-
-            for (conversation in toAdopt) {
-                val done = CompletableDeferred<Unit>()
-                adoptions += done
-                inboxFor(conversation.conversationId).send(InboxCommand.Adopt(conversation.maxSeq, done))
-            }
-
-            // Adoptions are durable before the next page is asked for; repairs are not waited on,
-            // because they are the slow part and each conversation's inbox already serialises it.
-            adoptions.forEach { it.await() }
 
             if (!page.hasMore) {
                 completed = true
@@ -918,8 +1212,12 @@ public class ImClient(
 
         writer.flushNow()
 
-        // §5.6 step 8. Only a run that reached `hasMore == false` may move this.
-        if (completed && cursors.advanceConversationCursor(newestUpdatedAt)) {
+        // §5.6 steps 8–9. Only a run that reached `hasMore == false`, and in which every repair
+        // settled, may move this. A same-connection retry that later succeeds does not move it
+        // either: the run is over, and the next one re-reads the same pages for free (K10).
+        if (!completed) return
+        val everyRepairSettled = outcomes.all { it.await() == RepairOutcome.Settled }
+        if (everyRepairSettled && cursors.advanceConversationCursor(newestUpdatedAt)) {
             writer.schedule()
         }
     }
@@ -963,6 +1261,14 @@ public class ImClient(
                     )
                 }
 
+                // Only a load that was read lets the writer write (CONTRACT.md §5.2(4)): before it,
+                // and for the whole session after a failed one, nothing reaches the store — a snapshot
+                // written without the loaded one would carry only what this session touched and wipe
+                // every other conversation's entry, which the next cold start then adopts past what
+                // it was owed. "Load started" is not "load finished", and "load failed" is neither.
+                // 只有读到快照的加载才放开写；加载失败的会话整段不写存储，否则写下去的快照会抹掉其余会话的条目。
+                writer.loadSettled = true
+
                 if (!persistent) {
                     logger.warn(
                         "ImCursorStore.inMemory(): cursors do not survive this process. Every cold " +
@@ -986,6 +1292,9 @@ public class ImClient(
             }
             cursorsLoaded = true
         }
+        // Nothing can have changed before the load — every mutation waits for it — but should
+        // anything have been held back, it is merged now and written at once.
+        if (writer.isDirty && !cursors.frozen) writer.flushNow()
     }
 
     private fun decodeMessage(frame: ImFrame): ImMessage? = try {
@@ -1017,5 +1326,25 @@ public class ImClient(
 
         /** 200 pages × 200 conversations. Past that, something is wrong with the server, not us. */
         const val MaxResumePages = 200
+
+        /**
+         * Refusals that neither settle a repair nor are retried on the same connection (CONTRACT.md
+         * §7.3, "held for the SDK's own repair"): `1100`–`1102` (a fresh token cures them), `1201`
+         * AppDisabled, `2101` AppSuspended and `2102` AppDeleted (an operator, a payment or a restore
+         * within the protection period brings the application back, and its messages are still on
+         * the server). Settling on any of them would step the cursors over those messages for good.
+         * Numeric for 2101/2102 on purpose: the shared error table names them in no client SDK yet,
+         * and the parity guard requires a code two SDKs name to be named by all five.
+         *
+         * 补洞的 held 码（契约 §7.3 一处定义）：1100–1102、1201、2101、2102——既不 settle、也不在本连接重试。
+         */
+        val RepairHeldCodes: Set<Int> = setOf(
+            ImErrorCode.Unauthorized,
+            ImErrorCode.TokenExpired,
+            ImErrorCode.TokenInvalid,
+            ImErrorCode.AppDisabled,
+            2101,
+            2102,
+        )
     }
 }

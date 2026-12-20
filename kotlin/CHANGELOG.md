@@ -13,6 +13,42 @@ published as `ImSdk.contractVersion`.
 First published release. The version is deliberately below 1.0.0: `1.0.0` is reserved for contract
 tiers T0 and T1 complete on **all five** SDKs. Nothing before this was ever published.
 
+### Changed (2026-12-20, one baseline, repairs with outcomes, commits that do not cross a hole)
+
+CONTRACT §11.1, rules A–E, ported from the TypeScript reference. `contractVersion` stays `"1.0"`
+until all five SDKs carry the whole set.
+
+- **A reconnect no longer hands over again what this process already handed over.** On every
+  connect `deliveredSeq` resets to `max(committedSeq, what was received contiguously)` for every
+  conversation, and the resume run computes each known conversation's repair range from there (it
+  beats the server's lower `gapsFrom`). Repairs judge duplicates against that contiguous mark for
+  every conversation. A cold start still replays everything above `committedSeq`.
+- **A conversation first seen live — a pushed message, or the acknowledgement of `msg.send` — is
+  adopted at `seq − 1` and that write is flushed before anything is handed over.** The live gap
+  check is "the conversation is known", not "`deliveredSeq > 0`". An adoption is one check-and-set,
+  so the resume run and a live first sight cannot both adopt one conversation.
+- **`commit` never carries the stored cursor over a hole.** A commit above the contiguous mark is
+  held and lands, whole, when the hole is repaired; a commit for a conversation the SDK has no record
+  of (before the first connect, say) establishes the position. `commit` no longer moves
+  `deliveredSeq` of a known conversation.
+- **A `conn.sync` run moves `conversationCursor` only when every repair it started settled** —
+  answered in full, declined as oversized, or refused with a terminal code (settled like oversized).
+- **A failed repair is retried on the same connection**: 1 s, doubling to a 30 s base, ±20 %
+  jitter, over `[mark + 1, max(deliveredSeq, toSeq)]` taken when it runs, through the
+  conversation's inbox; dropped when it settles, when the socket leaves `Open`, and on
+  `close()` / `logout()`. The held codes `1100`–`1102`, `1201`, `2101`, `2102` neither settle nor
+  are retried on the connection. No attempt limit; one error at the 30 s ceiling.
+- **An all-hidden `msg.sync` page with `hasMore` continues from `cursor + limit`**, instead of
+  jumping to `maxSeq + 1` and skipping the rest of the range (reachable with `maxAutoRepairSeq`
+  above 500); a page that returns old messages only is the no-progress case and reloads.
+- **Cursor writes**: nothing reaches the store before it has been read, nor for a session whose load
+  failed; every inbox command waits for the load. A failed write is retried on its own timer (the
+  debounce interval, 1 s when it is off, doubling to 30 s) and every failure is reported; a closed
+  client retries none.
+- **New `ImClient.errors: SharedFlow<ImException>`** — where those reports go (a failed cursor
+  write, a repair still failing at the retry ceiling); they are logged as before as well.
+- `Backoff.repairRetryBaseMillis` / `repairRetryDelay` and three `REPAIR_RETRY_*` constants.
+
 ### Added (2026-10-29, single-chat ids)
 
 - **`singleConversationId(a, b)`** — the id the server gives the single chat between two users,

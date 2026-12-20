@@ -150,6 +150,18 @@ public class ImConnection(
     @Volatile
     private var lastKick: KickEvent? = null
 
+    /**
+     * Moves when a socket goes `Open` and again when that session ends — before the requests in
+     * flight on it are failed. A gap-repair retry (CONTRACT.md §5.10) belongs to the session it was
+     * scheduled in: comparing this value is exact, where watching [state] can miss an
+     * `Open → Reconnecting → Open` that happened between two reads.
+     *
+     * 每次 socket 打开、以及该会话结束（在途请求被拒之前）各加一：同连接补洞重试只属于它登记时的那个会话。
+     */
+    @Volatile
+    internal var sessionEpoch: Long = 0
+        private set
+
     init {
         scope.launch {
             for (frame in inbound) {
@@ -532,6 +544,7 @@ public class ImConnection(
         var heartbeatJob: Job? = null
         if (opened.isCompleted && !finished.isCompleted) {
             everOpened = true
+            sessionEpoch += 1
             _state.value = ConnectionState.Open
             heartbeatJob = scope.launch { heartbeat(active) }
         }
@@ -540,6 +553,7 @@ public class ImConnection(
             finished.await()
         } finally {
             heartbeatJob?.cancel()
+            if (everOpened) sessionEpoch += 1
             socket = null
             // Whatever ended the session, release the socket: OkHttp keeps a reader thread and a
             // connection alive until someone says otherwise.
