@@ -50,7 +50,7 @@ public struct PendingDeviceLog: Decodable, Sendable, Hashable {
         self.reason = reason
     }
 
-    public init(from decoder: Decoder) throws {
+    public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         requestId = try container.decodeIfPresent(String.self, forKey: .requestId) ?? ""
         uploadUrl = try container.decodeIfPresent(String.self, forKey: .uploadUrl) ?? ""

@@ -455,3 +455,24 @@ final class GatedCursorStore: @unchecked Sendable {
         lock.unlock()
     }
 }
+
+/// Waits until every seq in `seqs` has reached `messages`.
+///
+/// The client yields a message into the stream in the same actor turn that moves the state a test
+/// usually waits on — the held commit landing, the cursor moving — but a `Collector` drains the stream
+/// on a task of its own. A test that waits on that actor state and then reads `messages.items` is
+/// racing the collector's task: it usually wins, and loses whenever the cooperative pool happens to
+/// run something else first (P2 lost it on CI, 2026-12-20). Wait on the messages themselves.
+///
+/// 消息在同一个 actor 回合里先 yield、后改状态，但 Collector 在自己的任务里取流：等状态再读 items 是在跟它赛跑。
+@discardableResult
+func waitUntilHandedOver(
+    _ messages: Collector<ImMessage>,
+    _ seqs: some Sequence<Int64>,
+    in conversationId: String? = nil
+) async -> Bool {
+    let wanted = Set(seqs)
+    return await waitUntil("seqs \(wanted.sorted()) handed over") {
+        wanted.isSubset(of: Set(handedOver(messages, in: conversationId)))
+    }
+}

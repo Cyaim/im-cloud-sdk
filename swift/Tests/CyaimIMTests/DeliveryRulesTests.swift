@@ -232,6 +232,7 @@ struct DeliveryRulesTests {
         _ = await waitUntil("the held commit") { await client.committedSeq(in: "c1") == 8 }
         await client.enterBackground()
         #expect(store.current.convSeqs["c1"] == 8)
+        _ = await waitUntil("six handed over") { messages.count == 6 }
         #expect(messages.items.map(\.seq) == [4, 8, 5, 6, 7, 8])
 
         await client.disconnect()
@@ -298,6 +299,8 @@ struct DeliveryRulesTests {
         #expect(await client.highestSeq(in: "c1") == K, "not advanced before the hole is repaired")
         socket.replyWindow(repair, "c1", K + 1, K + 2, maxSeq: K + 3)
         _ = await waitUntil("advanced to the own send") { await client.highestSeq(in: "c1") == K + 3 }
+        _ = await waitUntil("two handed over") { messages.count == 2 }
+        await settle()
         #expect(messages.items.map(\.seq) == [K + 1, K + 2])
 
         // The echo of our own send is a duplicate; the next live seq is contiguous — no further repair.
@@ -378,6 +381,7 @@ struct DeliveryRuleProbeTests {
         #expect(repair["fromSeq"]?.intValue == 3)
         socket.replyWindow(repair, "c1", 3, 9)
         _ = await waitUntil("the held commit") { await client.committedSeq(in: "c1") == 9 }
+        _ = await waitUntilHandedOver(messages, Int64(1) ... 9)
 
         let seen = Set(messages.items.map(\.seq))
         for seq in Int64(1) ... 9 {
@@ -518,6 +522,7 @@ struct DeliveryRuleProbeTests {
         #expect(repair["fromSeq"]?.intValue == K + 1)
         socket.replyWindow(repair, "c1", K + 1, K + 4)
         _ = await waitUntil("the held commit") { await client.committedSeq(in: "c1") == K + 4 }
+        _ = await waitUntilHandedOver(messages, [K + 1, K + 2, K + 4])
 
         let seen = Set(messages.items.map(\.seq))
         for seq in [K + 1, K + 2, K + 4] {

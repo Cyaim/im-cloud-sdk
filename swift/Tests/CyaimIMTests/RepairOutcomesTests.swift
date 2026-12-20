@@ -60,6 +60,7 @@ struct RepairOutcomesTests {
         _ = await waitUntil("conversationCursor moved") { await client.cursorSnapshot().conversationCursor == T + 20 }
         await client.enterBackground()
         #expect(store.current.conversationCursor == T + 20)
+        _ = await waitUntil("four handed over") { messages.count == 4 }
         #expect(messages.items.map { "\($0.conversationId):\($0.seq)" } == ["c2:6", "c2:7", "c1:11", "c1:12"])
 
         await client.disconnect()
@@ -303,6 +304,7 @@ struct RepairOutcomeProbeTests {
         let repair = try await socket.request("msg.sync", 0)
         socket.replyWindow(repair, "c1", 11, 12)
         _ = await waitUntil("conversationCursor moved") { await client.cursorSnapshot().conversationCursor == T + 30 }
+        _ = await waitUntil("four handed over") { messages.count == 4 }
         #expect(messages.items.map { "\($0.conversationId):\($0.seq)" } == ["c2:6", "c2:7", "c1:11", "c1:12"])
 
         await client.disconnect()
@@ -345,6 +347,8 @@ struct RepairOutcomeProbeTests {
         socket.replyWindow(repair, "c1", 11, 16)
         _ = await waitUntil("the held commit") { await client.committedSeq(in: "c1") == 16 }
         #expect(reloadedConversations(events).isEmpty)
+        _ = await waitUntilHandedOver(messages, Int64(11) ... 15)
+        await settle()
         let seen = messages.items.map(\.seq)
         for seq in Int64(11) ... 15 {
             #expect(occurrences(seen, seq) == 1, "seq \(seq) exactly once")
@@ -443,6 +447,7 @@ struct RepairOutcomeProbeTests {
         #expect(retry["toSeq"]?.intValue == 12)
         socket.replyWindow(retry, "c1", 5, 12)
         _ = await waitUntil("the held commit") { await client.committedSeq(in: "c1") == 12 }
+        _ = await waitUntilHandedOver(messages, [5, 6, 7, 9, 10, 11])
         await settle()
         #expect(timers.pending == 0)
         let seen = messages.items.map(\.seq)
@@ -710,6 +715,10 @@ struct DeliveryProbeConformanceTests {
         #expect(retry["toSeq"]?.intValue == K + 4, "max(deliveredSeq, toSeq of the failed repair)")
         socket.replyWindow(retry, "c1", K + 1, K + 4)
         _ = await waitUntil("the held commit") { await client.committedSeq(in: "c1") == K + 3 }
+        // The commit lands in the same actor turn that yields K+1…K+4; the collector drains on its own
+        // task. Wait for what is asserted, and give a duplicate the chance to show.
+        _ = await waitUntilHandedOver(messages, [K + 1, K + 2])
+        await settle()
         let seen = messages.items.map(\.seq)
         #expect(occurrences(seen, K + 1) == 1)
         #expect(occurrences(seen, K + 2) == 1)

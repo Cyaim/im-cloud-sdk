@@ -322,7 +322,7 @@ public actor ImLogRecorder {
     /// happened on that device" rather than as "the store was never writable".
     /// 只说一次：会失败的存储每次都失败，逐行告警会淹掉应用自己的输出。
     /// 而完全不说的代价是：接入方要等到有人来要日志、拿到一份空的，才知道存储从来就写不进去。
-    private func noteFailure(_ error: Error) {
+    private func noteFailure(_ error: any Error) {
         storeFailed = true
 
         guard !warned else { return }
