@@ -1,6 +1,14 @@
 # Changelog
 
-## [0.9.0] - Unreleased
+All notable changes to `cyaim_im` for Godot are recorded here. The version number is shared across all
+six Cyaim IM client SDKs: one number identifies a *contract*, not a platform.
+
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Versioning: [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
+
+## [0.9.0] — unreleased
+
+Implements client contract **1.1**.
 
 ### Added
 

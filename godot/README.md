@@ -162,6 +162,25 @@ The server silently ignores a field it does not know, so debug builds print a wa
 The operator of the application can ask a device for the SDK's log, `im.log`, which the SDK then uploads. It is
 kept in memory; set `ImClientOptions.log_store` to keep it across restarts.
 
+## Offline push
+
+The token comes from your push plugin to your game; the SDK cannot ask for it. Hand it over, and the SDK
+registers it again on every connect:
+
+```gdscript
+await im.push.set_token("fcm", token) # kept if offline, sent on the next connect
+await im.logout() # push.unregister, then closes the socket
+```
+
+- The provider is one of `apns`, `fcm`, `huawei`, `xiaomi`, `oppo`, `vivo` and `honor`.
+- **Call `logout()` when the user signs out, not `disconnect_from_server()`**, which leaves the token
+  registered: a device without a connection is what offline push is for.
+- When a game is uninstalled or killed without `logout()`, only your backend can remove the token, with
+  `DELETE /v1/users/{userId}/push-tokens/{deviceId}`.
+- **Notification text is set by your server.** A message whose `options.pushConfig` has a `title` or `body` is
+  refused with `1103`. `sound`, `channelId`, `badgeCount` and `payload` are allowed. Send a message with its
+  own text from your backend.
+
 ## Results and errors
 
 GDScript has no exceptions, so every call returns an `ImResult`. Check `ok` first.
@@ -216,5 +235,8 @@ One token can be passed to several calls and cancels them all. Cancelling abando
 ```
 godot --headless --path godot -s tests/run.gd
 ```
+
+`IM_RECORD_WIRE_SAMPLES=1` in the environment also rewrites `wire-samples/godot.json`, the requests the
+platform repository checks against the server.
 
 They use a fake socket and a fake clock. Running them takes Godot 4.5 or later; the addon does not.
