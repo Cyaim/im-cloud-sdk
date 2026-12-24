@@ -239,6 +239,23 @@ public object ImErrorCode {
      */
     public const val PushDeliveryNotFound: Int = 2401
 
+    // 2500-2599 customer-service desk. None of these answers a socket call: they belong to the HTTP
+    // surfaces around it, and are named so that a number read off a support ticket can be searched for.
+    // 客服码段：没有一个会从套接字调用回来，它们属于周围的 HTTP 面；有名字才搜得到。
+
+    public const val DeskNotFound: Int = 2500
+    public const val DeskLimitReached: Int = 2501
+    public const val SeatExhausted: Int = 2502
+    public const val NotSessionHolder: Int = 2503
+    public const val DeskGroupNotFound: Int = 2504
+    public const val DeskReadonly: Int = 2505
+    public const val BindingConflict: Int = 2506
+    public const val VisitorTokenInvalid: Int = 2507
+    public const val WidgetOriginDenied: Int = 2508
+    public const val AgentNotEnabled: Int = 2509
+    public const val ChannelWindowExhausted: Int = 2510
+    public const val TransferDeclined: Int = 2511
+
     /**
      * Codes worth trying again, unchanged, later. Computed from the code alone so that all five
      * SDKs agree (CONTRACT.md §7.3) — note that nothing outside this set is retryable, including

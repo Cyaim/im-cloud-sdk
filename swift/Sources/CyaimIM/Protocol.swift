@@ -147,6 +147,23 @@ public struct ImErrorCode: RawRepresentable, Hashable, Sendable, Codable, Custom
     ///
     /// 没有匹配的投递记录：记录只保留七天，或者这条通知根本不是本平台发的。
     public static let pushDeliveryNotFound = ImErrorCode(2401)
+
+    // 2500-2599 customer-service desk. None of these answers a socket call: they belong to the HTTP
+    // surfaces around it, and are named so that a number read off a support ticket can be searched for.
+    // 客服码段：没有一个会从套接字调用回来，它们属于周围的 HTTP 面；有名字才搜得到。
+
+    public static let deskNotFound = ImErrorCode(2500)
+    public static let deskLimitReached = ImErrorCode(2501)
+    public static let seatExhausted = ImErrorCode(2502)
+    public static let notSessionHolder = ImErrorCode(2503)
+    public static let deskGroupNotFound = ImErrorCode(2504)
+    public static let deskReadonly = ImErrorCode(2505)
+    public static let bindingConflict = ImErrorCode(2506)
+    public static let visitorTokenInvalid = ImErrorCode(2507)
+    public static let widgetOriginDenied = ImErrorCode(2508)
+    public static let agentNotEnabled = ImErrorCode(2509)
+    public static let channelWindowExhausted = ImErrorCode(2510)
+    public static let transferDeclined = ImErrorCode(2511)
 }
 
 /// Every failure the SDK reports, carrying the code and the server's trace id.

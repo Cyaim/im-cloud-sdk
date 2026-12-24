@@ -287,6 +287,23 @@ namespace Cyaim.Im
         /// </remarks>
         public const int PushDeliveryNotFound = 2401;
 
+        // 2500-2599 customer-service desk. None of these answers a socket call: they belong to the HTTP
+        // surfaces around it, and are named so that a number read off a support ticket can be searched for.
+        // 客服码段：没有一个会从套接字调用回来，它们属于周围的 HTTP 面；有名字才搜得到。
+
+        public const int DeskNotFound = 2500;
+        public const int DeskLimitReached = 2501;
+        public const int SeatExhausted = 2502;
+        public const int NotSessionHolder = 2503;
+        public const int DeskGroupNotFound = 2504;
+        public const int DeskReadonly = 2505;
+        public const int BindingConflict = 2506;
+        public const int VisitorTokenInvalid = 2507;
+        public const int WidgetOriginDenied = 2508;
+        public const int AgentNotEnabled = 2509;
+        public const int ChannelWindowExhausted = 2510;
+        public const int TransferDeclined = 2511;
+
         /// <summary>
         /// True for the four codes where the same call, sent again later, can succeed.
         /// </summary>

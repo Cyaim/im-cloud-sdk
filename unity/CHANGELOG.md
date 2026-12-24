@@ -8,6 +8,11 @@ to ask which platform.
 
 ## [Unreleased]
 
+### Added (2026-12-24)
+
+- `ImErrorCode` names the customer-service codes `2500`–`2511`. No socket call returns one; they come from
+  the HTTP surfaces around it.
+
 ### Changed (2026-12-20, contract 1.1)
 
 `ImSdk.contractVersion` is now `"1.1"` (CONTRACT §11.1): all five SDKs implement delivery rules A–E,
