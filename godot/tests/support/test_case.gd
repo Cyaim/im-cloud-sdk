@@ -3,6 +3,8 @@ extends RefCounted
 
 var failures := PackedStringArray()
 var checks := 0
+## Set by the runner. A test that expects an engine error or warning takes it from here.
+var engine_log: RefCounted
 
 
 func after_each() -> void:

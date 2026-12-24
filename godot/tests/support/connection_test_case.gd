@@ -12,6 +12,7 @@ const ImPushTarget := preload("res://addons/cyaim_im/im_push_target.gd")
 const ImRequestOptions := preload("res://addons/cyaim_im/im_request_options.gd")
 const ImSdk := preload("res://addons/cyaim_im/im_sdk.gd")
 const FakeClock := preload("fake_clock.gd")
+const FakeCursorStore := preload("fake_cursor_store.gd")
 const FakeTransport := preload("fake_transport.gd")
 
 const State := ImConnection.State
@@ -45,6 +46,9 @@ func options() -> ImClientOptions:
 	made.device_id = "device-1"
 	made.platform = 5
 	made.request_timeout_ms = 200
+	made.cursor_store = FakeCursorStore.new()
+	# Write through: the debounce has tests of its own.
+	made.cursor_flush_interval_ms = 0
 	made.clock = clock.read
 	# Zero jitter: the distribution is tested in test_backoff.gd.
 	made.random = func() -> float: return 0.0

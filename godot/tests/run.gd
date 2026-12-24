@@ -57,7 +57,9 @@ func _run() -> void:
 
 func _run_one(script: GDScript, method: String) -> PackedStringArray:
 	_error_log.take()
+	_error_log.take_warnings()
 	var test: RefCounted = script.new()
+	test.engine_log = _error_log
 	var progress := {"done": false}
 	_drive(test, method, progress)
 

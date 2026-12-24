@@ -24,7 +24,7 @@ func test_connect_then_invoke() -> void:
 		outcome.append(await client.invoke("example.newThing", {"id": 7}))
 	use.call()
 	accept()
-	check_eq(socket().raw_sent[0].get_slice('"target":', 1), '"example.newThing","body":{"id":7}}')
+	check_eq(socket().raw_sent[-1].get_slice('"target":', 1), '"example.newThing","body":{"id":7}}')
 	socket().reply_latest("example.newThing", {"ok": true})
 	step()
 	check(outcome.size() == 2 and outcome[0].ok, "connect_to_server did not succeed")
