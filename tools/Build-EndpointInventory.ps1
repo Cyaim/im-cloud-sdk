@@ -7,9 +7,9 @@
 .DESCRIPTION
     The inventory is the machine-readable half of SDK/CONTRACT.md: the list of every
     [WebSocket] endpoint the gateway exposes, its request and response payload shapes, the
-    ship tier it belongs to, and which of the five client SDKs types it today.
+    ship tier it belongs to, and which of the client SDKs type it today.
 
-    Why a generator and not a hand-written list: five SDK teams implement against this file,
+    Why a generator and not a hand-written list: every SDK is implemented against this file,
     and a hand-written list of 107 endpoints is wrong the first time someone adds an
     endpoint and does not update it. The list is derived from src/IM.Server/WsControllers,
     so it cannot drift from the server; only the tier assignment is human judgement, and
@@ -207,7 +207,7 @@ foreach ($file in (Get-ChildItem -LiteralPath $wsControllerDir -Filter '*.cs' -F
         if ($args) {
             # The `\??` is outside the capture group on purpose: an endpoint may take its request
             # nullable (`DeskCannedRequest? request`, for a call whose body is entirely optional),
-            # and the inventory names the TYPE — five SDKs generate a model from it, and
+            # and the inventory names the TYPE — every SDK generates a model from it, and
             # `DeskCannedRequest?` is not a type name in any of their languages. Without this the
             # generator threw on desk.canned and the inventory could not be rebuilt at all, which
             # is how it came to be three endpoints and several source lines out of date.
@@ -278,6 +278,7 @@ $sdkSources = [ordered]@{
     swift      = @('SDK/swift/Sources')
     flutter    = @('SDK/flutter/lib')
     unity      = @('SDK/unity/Runtime')
+    godot      = @('SDK/godot/addons/cyaim_im')
 }
 
 function Remove-Comments {
@@ -295,15 +296,24 @@ function Remove-Comments {
         left to do claimed the work was done, in the exact place the author had written that it
         was not.
 
-        The five languages share `//`, `/* */` and a doc form built on them (`///`, `/** */`), so
-        one pass covers all of them. String contents are left alone, which is the point — a target
+        Five of the six languages share `//`, `/* */` and a doc form built on them (`///`, `/** */`), so
+        one pass covers those. String contents are left alone, which is the point — a target
         name inside a string literal is what an implementation looks like.
+
+        GDScript has only `#` (`##` is its doc form), and `#` also occurs inside strings, so there
+        the strings are matched first and kept, and what is left starting with `#` is a comment.
+        GDScript 只有 # 注释，而字符串里也会有 #：先匹配字符串并原样留下，剩下的 # 才是注释。
 
         用注释判定覆盖率会把「文档里的反例」算成「已实现」：
         `group.setRole` 曾因为一行写着「它还没有类型化」的 JSDoc 而被报成 TypeScript 已实现——
         唯一一份说明「还剩什么没做」的文档，在作者亲手写下「没做」的那一行上声称做完了。
     #>
-    param([string] $Source)
+    param([string] $Source, [string] $Extension)
+
+    if ($Extension -eq '.gd') {
+        $string = '"""(?:\\.|[^\\])*?"""|''''''(?:\\.|[^\\])*?''''''|"(?:\\.|[^"\\])*"|''(?:\\.|[^''\\])*'''
+        return [regex]::Replace($Source, "($string)|#[^\r\n]*", '$1', 'Singleline')
+    }
 
     $withoutBlocks = [regex]::Replace($Source, '/\*.*?\*/', '', 'Singleline')
     return [regex]::Replace($withoutBlocks, '(?m)^\s*//.*$', '')
@@ -318,7 +328,7 @@ foreach ($sdk in $sdkSources.Keys) {
             throw "SDK source directory not found: $relative. Coverage would silently read 0."
         }
         foreach ($sdkFile in (Get-ChildItem -LiteralPath $absolute -File -Recurse | Sort-Object FullName)) {
-            [void]$builder.AppendLine((Remove-Comments ([System.IO.File]::ReadAllText($sdkFile.FullName))))
+            [void]$builder.AppendLine((Remove-Comments ([System.IO.File]::ReadAllText($sdkFile.FullName)) $sdkFile.Extension))
         }
     }
     $sdkText[$sdk] = $builder.ToString()
