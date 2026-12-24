@@ -102,6 +102,10 @@ func test_search_failures_say_whether_to_retry() -> void:
 		var pending := begin(client.msg.search, [{"keyword": "invoice"}])
 		refuse("msg.search", row[0])
 		check_refused(pending, row[0], "msg.search", row[1])
+
+
+func test_search_reports_an_index_timeout_as_a_retryable_1000() -> void:
+	open()
 	var pending := begin(client.msg.search, [{"keyword": "invoice"}])
 	socket().deliver({"id": socket().requests_to("msg.search").back().id, "target": "msg.search", "status": 1,
 			"body": {"code": 1000, "message": "internal error", "traceId": "trace-search", "serverTime": 1}})

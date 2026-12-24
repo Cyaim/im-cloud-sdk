@@ -91,10 +91,11 @@ func check_refused(pending: Pending, code: int, target: String, retryable := fal
 
 # --------------------------------------------------------------- the inventory
 
-static var _inventory := {}
+# Not static: with a static one the engine crashed on exit in about one run in thirty (Godot 4.7.2).
+var _inventory := {}
 
 
-static func inventory() -> Dictionary:
+func inventory() -> Dictionary:
 	if _inventory.is_empty():
 		_inventory = ImJson.decode(read_sdk_file("endpoint-inventory.json"))
 	return _inventory
