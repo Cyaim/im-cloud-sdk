@@ -1,20 +1,20 @@
-# 五端 SDK 各自的套件。
+# 各端 SDK 自己的套件（unity 除外，它在平台仓库里跑）。
 #
 # 这个仓库是 SDK 的权威副本，im-cloud 以子模块的形式把它挂在 SDK/ 下。分工是这样的：
 #
 #   这里跑         每个 SDK 自己的行为——退避、重连、补洞、请求管线。
-#                  这五个 job 是 main 的必需检查。
+#                  前五个 job 是 main 的必需检查；godot（2026-12-24 加入）还不是，设不设由仓库主人定。
 #   im-cloud 跑    跨仓库那半边：端点清单与 SDK 目录的生成器（它要同时读服务端源码），
-#                  以及 PushTargetParityTests——它读五份 SDK 的推送目标表，与服务端的
+#                  以及 PushTargetParityTests——它读六份 SDK 的推送目标表，与服务端的
 #                  PushTarget 穷举比对。那条检查在这里跑不了，因为这里没有服务端。
 #
-# §7 用代价换来的那条规则是「改协议就要同步改五个 SDK」：服务端加了字段而 SDK 不认，
+# §7 用代价换来的那条规则是「改协议就要同步改六个 SDK」：服务端加了字段而 SDK 不认，
 # 等于没加。所以两边缺一不可——这里绿了只说明每个 SDK 自己自洽。
 #
-# The five SDK suites. This repository is the SDK's source of truth; im-cloud vendors it back as a
-# submodule at SDK/. What runs here is each SDK's own behaviour, and these five jobs are required
-# checks on main. The cross-repository half — the endpoint-inventory and catalogue generators, which
-# read the server's source, and PushTargetParityTests, which compares all five SDK tables against
+# The SDK suites, all but Unity's. This repository is the SDK's source of truth; im-cloud vendors it back as a
+# submodule at SDK/. What runs here is each SDK's own behaviour, and the first five jobs are required
+# checks on main (godot, added 2026-12-24, is not yet). The cross-repository half — the endpoint-inventory and catalogue generators, which
+# read the server's source, and PushTargetParityTests, which compares all six SDK tables against
 # the server's PushTarget — stays in im-cloud, because the server is not here.
 #
 # Swift sits alongside the rest rather than in its own path-filtered workflow: on a public
@@ -358,3 +358,60 @@ jobs:
           path: wire-samples/swift.json
           if-no-files-found: error
           overwrite: true
+
+  godot:
+    name: Godot SDK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v5
+
+      # The engine's own release build, pinned by version and by hash: the hash was computed from this
+      # file on 2026-12-24, after checking the file against the release's SHA512-SUMS.txt. No editor
+      # licence and no display are involved. Moving to another Godot is a commit of its own.
+      # 引擎官方发布包，版本与哈希都钉住：哈希是 2026-12-24 对着发布页的 SHA512-SUMS.txt 核过之后算的。
+      - name: Install Godot
+        env:
+          GODOT_VERSION: 4.7.2-stable
+          GODOT_SHA256: cadd3204e728a35d3f13adb7fd0d7902636b79f6b95c40c265eb73b6c35329e4
+        run: |
+          set -euo pipefail
+          name="Godot_v${GODOT_VERSION}_linux.x86_64"
+          mkdir -p "$RUNNER_TEMP/godot"
+          cd "$RUNNER_TEMP/godot"
+          curl -fsSL --retry 3 -o godot.zip \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/${name}.zip"
+          echo "${GODOT_SHA256}  godot.zip" | sha256sum --check
+          unzip -q godot.zip
+          mv "$name" godot
+          chmod +x godot
+          ./godot --headless --version
+          echo "$RUNNER_TEMP/godot" >> "$GITHUB_PATH"
+
+      # GDScript reports a script that does not compile in the log and still exits 0, so the log is
+      # what is checked. The main scene loads every script of the addon and prints how many.
+      # 脚本编译不过时 Godot 照样以 0 退出，所以查的是日志。
+      - name: Every addon script loads
+        run: |
+          set -euo pipefail
+          godot --headless --path godot --quit 2>&1 | tee "$RUNNER_TEMP/load.log"
+          if grep -E 'SCRIPT ERROR|Parse Error' "$RUNNER_TEMP/load.log"; then
+            echo "::error::a script of godot/addons/cyaim_im does not load"
+            exit 1
+          fi
+          if ! grep -Eq '^loaded [1-9][0-9]* scripts' "$RUNNER_TEMP/load.log"; then
+            echo "::error::the main scene loaded no scripts, so the check above looked at nothing"
+            exit 1
+          fi
+
+      # The suite also compares wire-samples/godot.json with what this commit sends.
+      - name: Test
+        run: |
+          set -euo pipefail
+          godot --headless --path godot -s tests/run.gd 2>&1 | tee "$RUNNER_TEMP/test.log"
+          total=$(sed -n 's/^total: \([0-9]*\) failed: 0$/\1/p' "$RUNNER_TEMP/test.log")
+          if [ "${total:-0}" -lt 400 ]; then
+            echo "::error::expected at least 400 Godot tests and no failure, saw '${total:-no total line}' — raise this floor in the commit that adds tests, never lower it to make a run pass"
+            exit 1
+          fi
