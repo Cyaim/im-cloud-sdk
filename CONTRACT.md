@@ -624,7 +624,7 @@ Named factories are provided where they cost no dependency, and only as an expli
 | `sdk/unity` | `ImCursorStore.PersistentDataPath(subdirectory)` | `Application.persistentDataPath` |
 | `sdk/kotlin` | `ImCursorStore.file(path)` | plain JVM: the host app supplies the directory (see §6.3) |
 | `sdk/flutter` | `ImCursorStore.file(path)` | the SDK takes no `path_provider` dependency; the app supplies the directory |
-| `sdk/godot` | `ImFileCursorStore.for_account(endpoint, app_id, user_id)` | under `user://`; `ImMemoryCursorStore` is the in-memory one |
+| `sdk/godot` | `ImFileCursorStore.for_account(endpoint, app_id, user_id)` | under `user://`; `ImMemoryCursorStore` is the in-memory one. The store is a field of `ImClientOptions`, and connecting without one fails with `1001` |
 
 **Scope key: `(endpoint host, appId, userId)`.** Not the device id — the store is already local to
 the device. Including `userId` is what stops account switching on a shared device from handing one
