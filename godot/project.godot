@@ -1,0 +1,12 @@
+; Minimal project: it exists to run the tests. Games copy addons/cyaim_im, nothing else.
+config_version=5
+
+[application]
+
+config/name="Cyaim IM SDK"
+run/main_scene="res://tests/load_addon.tscn"
+config/features=PackedStringArray("4.3")
+
+[editor_plugins]
+
+enabled=PackedStringArray("res://addons/cyaim_im/plugin.cfg")

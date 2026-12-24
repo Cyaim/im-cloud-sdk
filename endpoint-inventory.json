@@ -33,7 +33,8 @@
       "kotlin": 107,
       "swift": 107,
       "flutter": 107,
-      "unity": 107
+      "unity": 107,
+      "godot": 107
     }
   },
   "tiers": {
@@ -47,7 +48,8 @@
         "kotlin": 3,
         "swift": 3,
         "flutter": 3,
-        "unity": 3
+        "unity": 3,
+        "godot": 3
       },
       "targets": [
         "conn.heartbeat",
@@ -65,7 +67,8 @@
         "kotlin": 18,
         "swift": 18,
         "flutter": 18,
-        "unity": 18
+        "unity": 18,
+        "godot": 18
       },
       "targets": [
         "msg.typing",
@@ -98,7 +101,8 @@
         "kotlin": 32,
         "swift": 32,
         "flutter": 32,
-        "unity": 32
+        "unity": 32,
+        "godot": 32
       },
       "targets": [
         "msg.receipt",
@@ -145,7 +149,8 @@
         "kotlin": 20,
         "swift": 20,
         "flutter": 20,
-        "unity": 20
+        "unity": 20,
+        "godot": 20
       },
       "targets": [
         "msg.burn",
@@ -180,7 +185,8 @@
         "kotlin": 34,
         "swift": 34,
         "flutter": 34,
-        "unity": 34
+        "unity": 34,
+        "godot": 34
       },
       "targets": [
         "msg.streamAbort",
@@ -235,7 +241,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -251,7 +258,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -267,7 +275,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -283,7 +292,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -300,7 +310,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -317,7 +328,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -333,7 +345,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -349,7 +362,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -365,7 +379,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -381,7 +396,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -397,7 +413,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -413,7 +430,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -429,7 +447,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -445,7 +464,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -461,7 +481,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -478,7 +499,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -495,7 +517,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -513,7 +536,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -530,7 +554,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -547,7 +572,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -563,7 +589,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -579,7 +606,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -596,7 +624,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -614,7 +643,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -631,7 +661,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -648,7 +679,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -665,7 +697,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -682,7 +715,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -698,7 +732,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -714,7 +749,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -730,7 +766,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -746,7 +783,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -762,7 +800,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -778,7 +817,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -794,7 +834,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -810,7 +851,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -826,7 +868,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -843,7 +886,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -860,7 +904,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -876,7 +921,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -893,7 +939,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -909,7 +956,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -925,7 +973,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -941,7 +990,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -958,7 +1008,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -974,7 +1025,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -990,7 +1042,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1006,7 +1059,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1022,7 +1076,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1038,7 +1093,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1054,7 +1110,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1071,7 +1128,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1088,7 +1146,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1104,7 +1163,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1120,7 +1180,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1137,7 +1198,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1154,7 +1216,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1171,7 +1234,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1188,7 +1252,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1204,7 +1269,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1220,7 +1286,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1236,7 +1303,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1252,7 +1320,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1268,7 +1337,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1285,7 +1355,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1301,7 +1372,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1317,7 +1389,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1333,7 +1406,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1349,7 +1423,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1366,7 +1441,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1382,7 +1458,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1398,7 +1475,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1415,7 +1493,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1431,7 +1510,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1447,7 +1527,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1463,7 +1544,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1480,7 +1562,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1497,7 +1580,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1514,7 +1598,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1531,7 +1616,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1547,7 +1633,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1563,7 +1650,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1580,7 +1668,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1596,7 +1685,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1612,7 +1702,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1628,7 +1719,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1644,7 +1736,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1660,7 +1753,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1676,7 +1770,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1693,7 +1788,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1709,7 +1805,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1725,7 +1822,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1741,7 +1839,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1757,7 +1856,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1773,7 +1873,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1789,7 +1890,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1805,7 +1907,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1821,7 +1924,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1837,7 +1941,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1853,7 +1958,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1869,7 +1975,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1885,7 +1992,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1901,7 +2009,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1917,7 +2026,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1933,7 +2043,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1949,7 +2060,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     },
     {
@@ -1965,7 +2077,8 @@
         "kotlin": true,
         "swift": true,
         "flutter": true,
-        "unity": true
+        "unity": true,
+        "godot": true
       }
     }
   ],

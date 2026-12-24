@@ -13,6 +13,11 @@ First published release. The version is deliberately **0.9.0** rather than 1.0.0
 reserved for tiers 0 and 1 complete on all five SDKs, and until then the number would be a promise
 the family does not keep. Implements client contract **1.1**.
 
+### Added (2026-12-24)
+
+- `ImErrorCode` names the customer-service codes `2500`–`2511`. No socket call returns one; they come from
+  the HTTP surfaces around it.
+
 ### Changed (2026-12-20, contract 1.1)
 
 `ImSdk.contractVersion` is now `"1.1"` (CONTRACT §11.1): all five SDKs implement delivery rules A–E,

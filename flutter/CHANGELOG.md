@@ -9,6 +9,11 @@ First published release. It is deliberately **not** `1.0.0` — `1.0.0` is reser
 tiers T0 and T1 complete on all five platforms with §5 and §6 implemented everywhere. The previous
 `1.0.0` in this manifest had never been published and was a promise the SDK did not keep.
 
+### Added (2026-12-24)
+
+- `ImErrorCode` names the customer-service codes `2500`–`2511`. No socket call returns one; they come from
+  the HTTP surfaces around it.
+
 ### Changed (2026-12-20, contract 1.1)
 
 `ImSdk.contractVersion` is now `"1.1"` (CONTRACT §11.1): all five SDKs implement delivery rules A–E,

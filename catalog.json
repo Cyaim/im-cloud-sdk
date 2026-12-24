@@ -94,6 +94,23 @@
       "source": "SDK/unity/Runtime"
     },
     {
+      "id": "godot",
+      "name": "Godot",
+      "kind": "client",
+      "language": "GDScript",
+      "package": "cyaim_im",
+      "version": "0.9.0",
+      "install": "Copy godot/addons/cyaim_im from https://github.com/Cyaim/im-cloud-sdk into your project's addons/ folder",
+      "targets": [
+        "Godot 4.3+",
+        "GDScript, no native library"
+      ],
+      "docs": "SDK/godot/README.md",
+      "changelog": "SDK/godot/CHANGELOG.md",
+      "demo": null,
+      "source": "SDK/godot/addons/cyaim_im"
+    },
+    {
       "id": "dotnet",
       "name": ".NET server",
       "kind": "server",

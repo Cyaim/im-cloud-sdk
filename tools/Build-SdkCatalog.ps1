@@ -10,7 +10,7 @@
 
     Why a generator and not a hand-written list, for the reason Build-EndpointInventory.ps1 gives:
     the version numbers already exist, once each, in package.json / build.gradle.kts /
-    pubspec.yaml / Package.swift / the .csproj. A second copy typed into a JSON file is a number
+    pubspec.yaml / Package.swift / plugin.cfg / the .csproj. A second copy typed into a JSON file is a number
     that is right on the day it is written and wrong the first time an SDK is released without
     anyone remembering this file. Here the manifests are the source and this file is derived.
     为什么用生成器：版本号本来就各存一份在各自的清单里，手抄进 JSON 的第二份，
@@ -83,6 +83,7 @@ $typescriptVersion = Get-RequiredMatch 'SDK/typescript/package.json' '"version"\
 $unityVersion      = Get-RequiredMatch 'SDK/unity/package.json'      '"version"\s*:\s*"([^"]+)"' 'the UPM version'
 $kotlinVersion     = Get-RequiredMatch 'SDK/kotlin/build.gradle.kts' '(?m)^\s*version\s*=\s*"([^"]+)"' 'the Gradle version'
 $flutterVersion    = Get-RequiredMatch 'SDK/flutter/pubspec.yaml'    '(?m)^version:\s*([^\s#]+)' 'the pub version'
+$godotVersion      = Get-RequiredMatch 'SDK/godot/addons/cyaim_im/plugin.cfg' '(?m)^version\s*=\s*"([^"]+)"' 'the plugin version'
 
 # Swift Package Manager carries no version in Package.swift — a Swift package IS its git tag — so
 # the CHANGELOG's newest heading is the authority there, and it is checked against the others below.
@@ -95,16 +96,17 @@ $clientVersions = [ordered]@{
     swift      = $swiftVersion
     flutter    = $flutterVersion
     unity      = $unityVersion
+    godot      = $godotVersion
 }
 
-# SDK/CONTRACT.md: "the version number is shared across all five client SDKs — one number
+# SDK/CONTRACT.md: "the version number is shared across all six client SDKs — one number
 # identifies a contract, not a platform". If that stops being true, the catalogue must not be the
 # place where it is quietly papered over.
-# CONTRACT 明说五个客户端 SDK 共用一个版本号——它一旦不再成立，也不该由这份目录悄悄抹平。
+# CONTRACT 明说六个客户端 SDK 共用一个版本号——它一旦不再成立，也不该由这份目录悄悄抹平。
 $distinct = @($clientVersions.Values | Sort-Object -Unique)
 if ($distinct.Count -ne 1) {
     $detail = ($clientVersions.Keys | ForEach-Object { "$_=$($clientVersions[$_])" }) -join ', '
-    throw ("The five client SDKs no longer share one version ($detail). SDK/CONTRACT.md says one " +
+    throw ("The six client SDKs no longer share one version ($detail). SDK/CONTRACT.md says one " +
         "number identifies a contract, not a platform — reconcile them, or change the contract first.")
 }
 
@@ -167,12 +169,12 @@ $platforms = @(
         id = 'swift'; name = 'iOS / macOS'; kind = 'client'; language = 'Swift'
         package = 'CyaimIM'; version = $swiftVersion
         # The mirror repository does not exist yet (measured 2026-09-14: 404), and until it does
-        # this line is the future install command, exactly like the other five rows -- not one
-        # of the six packages resolves today. What it must not also be is spelled differently
+        # this line is the future install command, exactly like the other registry rows -- not one
+        # of those packages resolves today. What it must not also be is spelled differently
         # in each place it appears: this line spelled the owner in lower case, CONTRACT.md §9.4
         # spelled it `Cyaim/im-swift`, and nobody had compared them. GitHub redirects a wrong-cased
         # owner in a browser, which is exactly why the disagreement survived unnoticed.
-        # 镜像仓尚未建立；这一行与其余五行一样是「发布之后」的安装命令，但至少要与另外两处拼法一致。
+        # 镜像仓尚未建立；这一行与其余注册表行一样是「发布之后」的安装命令，但至少要与另外两处拼法一致。
         install = ".package(url: `"https://github.com/Cyaim/im-swift`", from: `"$swiftVersion`")"
         targets = @('Swift 6.0+', 'iOS', 'macOS')
         docs = 'SDK/swift/README.md'; changelog = 'SDK/swift/CHANGELOG.md'
@@ -202,6 +204,17 @@ $platforms = @(
         targets = @('Unity 2021.3+', 'IL2CPP', 'WebGL')
         docs = 'SDK/unity/README.md'; changelog = 'SDK/unity/CHANGELOG.md'
         demo = 'SDK/unity/Samples~/ChatQuickstart'; source = 'SDK/unity/Runtime'
+    }
+    [ordered]@{
+        id = 'godot'; name = 'Godot'; kind = 'client'; language = 'GDScript'
+        package = 'cyaim_im'; version = $godotVersion
+        # Not in the Godot Asset Library, so the install is a copy, as godot/README.md says. No tag is
+        # named: there is none yet (CONTRACT §9.3), and unlike a registry command this line works today.
+        # 没有上架 Asset Library，所以安装就是拷目录。不写 tag：今天还没有任何 tag，而这一行今天就能照做。
+        install = "Copy godot/addons/cyaim_im from https://github.com/Cyaim/im-cloud-sdk into your project's addons/ folder"
+        targets = @('Godot 4.3+', 'GDScript, no native library')
+        docs = 'SDK/godot/README.md'; changelog = 'SDK/godot/CHANGELOG.md'
+        demo = $null; source = 'SDK/godot/addons/cyaim_im'
     }
     [ordered]@{
         id = 'dotnet'; name = '.NET server'; kind = 'server'; language = 'C#'

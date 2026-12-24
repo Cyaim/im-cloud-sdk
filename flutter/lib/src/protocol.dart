@@ -257,6 +257,23 @@ abstract final class ImErrorCode {
   /// 没有匹配的投递记录：记录只保留七天，或者这条通知根本不是本平台发的。
   static const int pushDeliveryNotFound = 2401;
 
+  // 2500-2599 customer-service desk. None of these answers a socket call: they belong to the HTTP
+  // surfaces around it, and are named so that a number read off a support ticket can be searched for.
+  // 客服码段：没有一个会从套接字调用回来，它们属于周围的 HTTP 面；有名字才搜得到。
+
+  static const int deskNotFound = 2500;
+  static const int deskLimitReached = 2501;
+  static const int seatExhausted = 2502;
+  static const int notSessionHolder = 2503;
+  static const int deskGroupNotFound = 2504;
+  static const int deskReadonly = 2505;
+  static const int bindingConflict = 2506;
+  static const int visitorTokenInvalid = 2507;
+  static const int widgetOriginDenied = 2508;
+  static const int agentNotEnabled = 2509;
+  static const int channelWindowExhausted = 2510;
+  static const int transferDeclined = 2511;
+
   /// Whether trying the same call again could plausibly produce a different answer.
   ///
   /// Exactly four codes, and the same four in all five SDKs (`sdk/CONTRACT.md` §7.3). Everything
