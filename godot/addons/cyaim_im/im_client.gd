@@ -174,8 +174,8 @@ func is_cursor_scope_rejected() -> bool:
 
 
 ## Subscribes to a server event, e.g. ImPushTarget.Read: `listener(payload)`, where payload is null when
-## the event has none. Returns a Callable that unsubscribes. Call it after configure(), which starts
-## over with no listeners.
+## the event has none. Returns a Callable that ends this subscription and no other; a listener subscribed
+## twice is called twice. Call it after configure(), which starts over with no listeners.
 func on_event(target: String, listener: Callable) -> Callable:
 	if _connection == null:
 		push_error("[im] on_event() before configure()")

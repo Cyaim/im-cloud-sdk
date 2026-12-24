@@ -26,6 +26,17 @@ func test_maps_status_1_to_1000_internal_error_with_the_transport_message() -> v
 	check_eq(call.result.error.message, "the endpoint threw")
 
 
+## The two layers are never merged: a call that was not delivered has no business outcome to read.
+func test_a_non_zero_status_never_reads_the_business_code() -> void:
+	var body := {"code": 1302, "message": "not friends", "traceId": "trace-9", "data": {"x": 1}}
+	for expected: Array in [[1, 1000], [2, 1008], [3, 1000]]:
+		var call := _request_answered_with({"status": expected[0], "body": body})
+		check_error(call, expected[1], "status %d" % expected[0])
+		check_eq(call.result.error.trace_id, "trace-9")
+	var success := _request_answered_with({"status": 1, "body": {"code": 0}})
+	check_error(success, 1000, "status 1 with code 0")
+
+
 func test_carries_trace_id_and_target_onto_a_business_failure() -> void:
 	var call := _request_answered_with({"status": 0, "body": {
 		"code": 1302, "message": "not friends", "traceId": "trace-9"}})
@@ -111,9 +122,39 @@ func test_leaves_nothing_pending_after_an_ordinary_reply() -> void:
 	step()
 	check_eq(call.result.data, 3)
 	check_eq(connection.get_pending_count(), 0)
-	check_eq(request_options.cancel_token.cancelled.get_connections().size(), 0, "still listening")
+	check_eq(request_options.cancel_token._callbacks.size(), 0, "still listening")
 	request_options.cancel_token.cancel()
 	check_eq(call.result.ok, true)
+
+
+func test_one_token_cancels_every_request_it_was_passed_to() -> void:
+	var connection := open_connection()
+	var request_options := _cancellable()
+	var calls: Array[ImCall] = []
+	for i in 3:
+		calls.append(connection.request("msg.send", {}, request_options))
+	var other := connection.request("msg.send")
+
+	request_options.cancel_token.cancel()
+	for call in calls:
+		check(call.is_done() and call.result.cancelled, "was not cancelled")
+	check(not other.is_done(), "cancelled a request without the token")
+	check_eq(connection.get_pending_count(), 1)
+
+
+func test_disconnecting_as_the_first_cancelled_request_resumes_leaves_the_rest_cancelled() -> void:
+	var connection := open_connection()
+	var request_options := _cancellable()
+	var use := func() -> void:
+		await connection.request("msg.send", {}, request_options).wait()
+		connection.close()
+	use.call()
+	var second := connection.request("msg.send", {}, request_options)
+
+	request_options.cancel_token.cancel()
+	check(second.is_done() and second.result.cancelled, "the second was not cancelled")
+	check_eq(connection.get_pending_count(), 0)
+	check_eq(connection.get_state(), State.CLOSED)
 
 
 # --------------------------------------------------- token expiry on a live socket
@@ -158,6 +199,155 @@ func test_surfaces_1101_with_requires_reauth_when_the_host_app_has_no_fresh_toke
 	check_error(call, 1101)
 	check_eq(call.result.error.requires_reauth, true)
 	check_eq(call.result.error.target, "conv.list")
+
+
+# ------------------------------------------------ while the application fetches a token
+
+## Its coroutine dies with it, as a scene's does when the game changes scene.
+class TokenSource extends Node:
+	signal answered(token: String)
+	var asked := 0
+
+	func fetch() -> String:
+		asked += 1
+		return await answered
+
+
+## A client whose request was just answered 1101 and which is now waiting for `source`.
+func _expired(with: ImClientOptions, source: TokenSource, request_options: ImRequestOptions = null) -> ImCall:
+	with.on_token_expired = source.fetch
+	var client := open_client(with)
+	return _answer_1101(client, request_options)
+
+
+func _answer_1101(client: ImClient, request_options: ImRequestOptions = null) -> ImCall:
+	var call := client.start("group.info", {}, request_options)
+	socket().reply(socket().requests_to("group.info").back(), null, 1101, {"message": "token expired"})
+	step()
+	return call
+
+
+func test_disconnecting_during_a_token_fetch_settles_the_request_with_its_1101() -> void:
+	var source := TokenSource.new()
+	var with := options()
+	var call := _expired(with, source)
+	check(not call.is_done(), "did not wait for the token")
+	_subject.disconnect_from_server()
+	check_error(call, 1101)
+
+	# The next session asks again, and the answer to the old question is not taken for the new one.
+	_subject.connect_to_server()
+	accept()
+	var next := TokenSource.new()
+	with.on_token_expired = next.fetch
+	call = _answer_1101(_subject)
+	source.answered.emit("stale")
+	check_eq(socket().requests_to("conn.reauth").size(), 0, "used a token fetched for the old session")
+	next.answered.emit("token-2")
+	check_eq(socket().requests_to("conn.reauth").back().body, {"token": "token-2"})
+	check(not call.is_done(), "settled before the reauth")
+	source.free()
+	next.free()
+
+
+func test_freeing_the_client_during_a_token_fetch_settles_the_request() -> void:
+	var source := TokenSource.new()
+	var call := _expired(options(), source)
+	_subject.free()
+	_subject = null
+	check_error(call, 1101)
+	source.answered.emit("late")
+	source.free()
+
+
+func test_a_token_source_that_never_answers_is_given_up_on() -> void:
+	var source := TokenSource.new()
+	var with := options()
+	var call := _expired(with, source)
+	source.free()
+	step(199)
+	check(not call.is_done(), "gave up early")
+	step(1)
+	check_error(call, 1101)
+
+	# On the same connection, with a source that works.
+	with.on_token_expired = func() -> String: return "token-2"
+	call = _answer_1101(_subject)
+	socket().reply_latest("conn.reauth", null)
+	step()
+	socket().reply_latest("group.info", {"ok": true})
+	step()
+	check(call.is_done() and call.result.ok, "a later 1101 was not repaired")
+
+
+func test_a_new_token_source_works_after_a_reconnect() -> void:
+	var source := TokenSource.new()
+	var with := options()
+	var first := _expired(with, source)
+	source.free()
+	_subject.disconnect_from_server()
+	check_error(first, 1101)
+
+	with.on_token_expired = func() -> String: return "token-2"
+	_subject.connect_to_server()
+	accept()
+	var call := _answer_1101(_subject)
+	socket().reply_latest("conn.reauth", null)
+	step()
+	socket().reply_latest("group.info", {"ok": true})
+	step()
+	check(call.is_done() and call.result.ok, "the 1101 was not repaired")
+
+
+func test_cancelling_during_a_token_fetch_settles_that_request_only() -> void:
+	var source := TokenSource.new()
+	var request_options := _cancellable()
+	var cancelled := _expired(options(), source, request_options)
+	var other := _answer_1101(_subject)
+	request_options.cancel_token.cancel()
+	check(cancelled.is_done() and cancelled.result.cancelled, "was not cancelled")
+	check(not other.is_done(), "cancelled the other request")
+	check_eq(source.asked, 1)
+
+	source.answered.emit("token-2")
+	socket().reply_latest("conn.reauth", null)
+	step()
+	check_eq(socket().requests_to("group.info").size(), 3, "only the other request is sent again")
+	source.free()
+
+
+func test_a_reconnect_whose_token_source_never_answers_closes() -> void:
+	var source := TokenSource.new()
+	var with := options()
+	with.on_token_expired = source.fetch
+	var opening := new_connection(with).open()
+	socket().die("im-kick:TokenExpired")
+	step()
+	source.free()
+	step(199)
+	check(not opening.is_done(), "gave up early")
+	step(1)
+	check_error(opening, 1101)
+	check_eq(_subject.get_state(), State.CLOSED)
+	check_eq(_subject.get_timers().pending_count(), 0)
+
+
+func test_an_answer_in_time_leaves_no_timer_behind() -> void:
+	var source := TokenSource.new()
+	var with := options()
+	with.on_token_expired = source.fetch
+	var connection := open_connection(with)
+	socket().die("im-kick:TokenExpired")
+	step()
+	step(150)
+	source.answered.emit("token-2")
+	step()
+	accept()
+	step(100)
+	check_eq(connection.get_state(), State.OPEN)
+	check_eq(connection.get_current_token(), "token-2")
+	check_eq(connection.get_timers().pending_count(), 1, "only the heartbeat")
+	source.free()
 
 
 # ------------------------------------------------------------ feature flags, kicks

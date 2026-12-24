@@ -52,6 +52,36 @@ func test_hands_messages_and_events_to_the_application() -> void:
 	check_eq(reads, [{"readSeq": 3}])
 
 
+func test_each_listener_of_an_event_is_its_own_subscription() -> void:
+	var client := open_client()
+	var first := []
+	var second := []
+	client.on_event("evt.read", first.append)
+	var off_second := client.on_event("evt.read", second.append)
+	socket().push("evt.read", 1)
+	step()
+	off_second.call()
+	off_second.call()
+	socket().push("evt.read", 2)
+	step()
+	check_eq(first, [1, 2])
+	check_eq(second, [1])
+
+
+func test_a_listener_subscribed_twice_is_called_twice_until_each_is_ended() -> void:
+	var client := open_client()
+	var seen := []
+	var listener := func(payload: Variant) -> void: seen.append(payload)
+	var offs: Array[Callable] = [
+		client.on_event("evt.read", listener), client.on_event("evt.read", listener)]
+	for payload in 3:
+		socket().push("evt.read", payload)
+		step()
+		if payload < 2:
+			offs[payload].call()
+	check_eq(seen, [0, 0, 1])
+
+
 func test_reports_every_state_once() -> void:
 	var client := new_client()
 	var states := []

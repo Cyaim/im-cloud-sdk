@@ -45,7 +45,7 @@ class Pending:
 	var target: String
 	var timer: int
 	var cancel_token: _CancelToken
-	var on_cancel: Callable
+	var cancel_handle: int
 
 
 var _options: _Options
@@ -60,7 +60,10 @@ var _transport: _Transport = null
 var _generation := 0
 
 var _pending := {}
+## target -> {handle: listener}. By handle, because Godot ignores bound arguments when it compares
+## Callables and would take two listeners for one.
 var _listeners := {}
+var _next_handle := 1
 var _open_calls: Array[_Call] = []
 ## [transport, deadline_ms] pairs.
 var _lingering := []
@@ -75,6 +78,8 @@ var _connect_timer := 0
 
 ## One at a time: twenty requests failing 1101 together must not fetch twenty tokens.
 var _reauth_call: _Call = null
+## The application fetching a token, for a reauth, a reconnect or both.
+var _token_fetch: _Call = null
 
 ## The kick that closed the last socket, and the reason an attempt could not begin: what a waiting
 ## open() reports.
@@ -107,14 +112,15 @@ func get_timers() -> _Timers:
 	return _timers
 
 
-## Subscribes to a server push target: `listener(frame: Dictionary)`. Returns a Callable that
-## unsubscribes.
+## Subscribes to a server push target: `listener(frame: Dictionary)`. Returns a Callable that ends this
+## subscription and no other. A listener subscribed twice is called twice.
 func on(target: String, listener: Callable) -> Callable:
 	if not _listeners.has(target):
-		_listeners[target] = []
-	if not _listeners[target].has(listener):
-		_listeners[target].append(listener)
-	return _off.bind(target, listener)
+		_listeners[target] = {}
+	var handle := _next_handle
+	_next_handle += 1
+	_listeners[target][handle] = listener
+	return _off.bind(target, handle)
 
 
 ## Opens the connection. The call settles once it is open, waiting out failed attempts and their
@@ -144,6 +150,7 @@ func close() -> void:
 	var orphans := _take_pending()
 	_set_state(State.CLOSED)
 	_fail(orphans, "connection closed")
+	_abandon_token_fetch()
 
 
 ## Sends a request. The call settles with the unwrapped payload or an ImError.
@@ -170,8 +177,12 @@ func _run_request(call: _Call, target: String, body: Variant, options: _RequestO
 	var result := await _attempt_request(target, body, options)
 	# A token that expired mid-session is repaired on the socket that is already open, and the request
 	# reissued once (CONTRACT §7.4).
-	if _should_reauth(result, target) and await _reauth():
-		result = await _attempt_request(target, body, options)
+	if _should_reauth(result, target):
+		var renewed := await _reauth(options.cancel_token if options != null else null)
+		if renewed.ok:
+			result = await _attempt_request(target, body, options)
+		elif renewed.cancelled:
+			result = renewed
 	call.settle(result)
 
 
@@ -204,8 +215,7 @@ func _send(target: String, body: Variant, options: _RequestOptions) -> _Call:
 	entry.timer = _timers.set_timeout(_on_request_timeout.bind(id), timeout_ms)
 	if cancel_token != null:
 		entry.cancel_token = cancel_token
-		entry.on_cancel = _on_request_cancelled.bind(id)
-		cancel_token.cancelled.connect(entry.on_cancel)
+		entry.cancel_handle = cancel_token.on_cancel(_on_request_cancelled.bind(id))
 	_pending[id] = entry
 
 	var payload := {"id": id, "target": target, "body": {} if body == null else body}
@@ -225,7 +235,7 @@ func _take(id: String) -> Pending:
 	_pending.erase(id)
 	_timers.clear_timeout(entry.timer)
 	if entry.cancel_token != null:
-		entry.cancel_token.cancelled.disconnect(entry.on_cancel)
+		entry.cancel_token.off_cancel(entry.cancel_handle)
 	return entry
 
 
@@ -240,7 +250,11 @@ func _take_pending() -> Array[Pending]:
 ## may well have run (CONTRACT §7.2).
 func _fail(entries: Array[Pending], message: String) -> void:
 	for entry in entries:
-		entry.call.settle(_failure(_Code.Timeout, message, entry.target))
+		if entry.cancel_token != null and entry.cancel_token.is_cancelled:
+			# Closed by what an earlier request on the same token resumed.
+			entry.call.settle(_Result.cancellation())
+		else:
+			entry.call.settle(_failure(_Code.Timeout, message, entry.target))
 
 
 func _on_request_timeout(id: String) -> void:
@@ -289,14 +303,22 @@ func _should_reauth(result: _Result, target: String) -> bool:
 			and _options.on_token_expired.is_valid())
 
 
-## Swaps the token on the live socket.
-func _reauth() -> bool:
-	var call := _reauth_call
-	if call == null:
-		call = _Call.new()
-		_reauth_call = call
-		_run_reauth(call)
-	return (await call.wait()).ok
+## Swaps the token on the live socket. Cancelling ends this caller's wait, not the swap.
+func _reauth(cancel_token: _CancelToken) -> _Result:
+	var shared := _reauth_call
+	if shared == null:
+		shared = _Call.new()
+		_reauth_call = shared
+		_run_reauth(shared)
+	if cancel_token == null or shared.is_done():
+		return await shared.wait()
+
+	var waiter := _Call.new()
+	shared.completed.connect(waiter.settle)
+	var handle := cancel_token.on_cancel(waiter.settle.bind(_Result.cancellation()))
+	var result := await waiter.wait()
+	cancel_token.off_cancel(handle)
+	return result
 
 
 func _run_reauth(call: _Call) -> void:
@@ -310,10 +332,35 @@ func _run_reauth(call: _Call) -> void:
 	call.settle(result)
 
 
+## Asks the application for a token. Empty when it has none, takes too long, or close() comes first.
 func _fetch_token() -> String:
 	if not _options.on_token_expired.is_valid():
 		return ""
-	return _text(await _options.on_token_expired.call())
+	var fetch := _token_fetch
+	if fetch == null:
+		fetch = _Call.new()
+		_token_fetch = fetch
+		var timer := _timers.set_timeout(_abandon_token_fetch, _options.request_timeout_ms)
+		_ask_for_token(fetch)
+		await fetch.wait()
+		_timers.clear_timeout(timer)
+	return (await fetch.wait()).data
+
+
+func _ask_for_token(fetch: _Call) -> void:
+	_finish_token_fetch(fetch, _text(await _options.on_token_expired.call()))
+
+
+func _abandon_token_fetch() -> void:
+	if _token_fetch != null:
+		_finish_token_fetch(_token_fetch, "")
+
+
+## An answer to a fetch that has been given up on is ignored: a call settles once.
+func _finish_token_fetch(fetch: _Call, token: String) -> void:
+	if _token_fetch == fetch:
+		_token_fetch = null
+	fetch.settle(_Result.success(token))
 
 
 # --------------------------------------------------------------------- socket
@@ -459,16 +506,20 @@ func _dispatch(text: String) -> void:
 func _notify(target: String, frame: Dictionary) -> void:
 	if not _listeners.has(target):
 		return
-	for listener: Callable in _listeners[target].duplicate():
-		if not listener.is_valid():
-			# Its object was freed without unsubscribing.
-			_off(target, listener)
-		elif _listeners[target].has(listener):
+	for handle: int in _listeners[target].keys():
+		# An earlier listener may have ended this subscription.
+		if not _listeners[target].has(handle):
+			continue
+		var listener: Callable = _listeners[target][handle]
+		if listener.is_valid():
 			listener.call(frame)
+		else:
+			# Its object was freed without unsubscribing.
+			_off(target, handle)
 
 
-func _off(target: String, listener: Callable) -> void:
-	_listeners[target].erase(listener)
+func _off(target: String, handle: int) -> void:
+	_listeners[target].erase(handle)
 
 
 func _emit_kick(reason: String) -> void:

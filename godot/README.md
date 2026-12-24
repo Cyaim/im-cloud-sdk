@@ -55,8 +55,17 @@ func _on_message(message: Dictionary) -> void:
 	im.commit(message.conversationId, message.seq)
 ```
 
-The client must be in the scene tree, or have its `poll()` called every frame. It keeps running while the
-game is paused.
+The client must be in the scene tree, or have its `poll(delta)` called every frame. It keeps running while
+the game is paused.
+
+**Outside the tree it stops completely.** After `remove_child(im)`, or when the scene that holds it is
+taken out, nothing is polled: calls in progress neither complete nor time out, so an `await` on one waits
+until the client is back in the tree, and no heartbeats are sent meanwhile. Keep the
+client in an autoload, or call `im.poll(delta)` yourself.
+
+For the same reason `on_token_expired` should belong to something that outlives the scene. A coroutine of a
+freed node never returns; the SDK gives up on it after `request_timeout_ms` and goes on as if there were no
+new token.
 
 ## Receiving every message once you have been away
 
@@ -141,7 +150,7 @@ im.invoke("msg.search", {"keyword": "x"}, options)
 options.cancel_token.cancel()
 ```
 
-Cancelling abandons the reply. It does not undo what the server has already done.
+One token can be passed to several calls and cancels them all. Cancelling abandons the reply. It does not undo what the server has already done.
 
 ## Things to know
 
