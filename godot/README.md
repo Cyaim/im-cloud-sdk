@@ -8,6 +8,24 @@ Web exports without thread support, and on Android and iOS.
 Copy `addons/cyaim_im` into your project's `addons` folder. The classes register themselves; enabling the
 plugin in Project Settings is optional.
 
+## Five minutes to a first message
+
+[`example/`](example) is a chat between two users in one script, [`main.gd`](example/main.gd): it connects, sends,
+receives, reconnects by itself and saves its position. It uses the SDK next to it, so clone this repository rather
+than copying the folder out.
+
+1. Get a user token for each of two users, say `alice` and `bob`. Your backend issues them with
+   `POST /v1/users/{userId}/token`; for a first try, the developer tools of the console make one too.
+2. Open `example/project.godot` in Godot and run it once. It says what is not set yet.
+3. Run it twice, once for each user:
+
+```
+godot --path example -- --endpoint=wss://im.example.com --app_id=... --user_id=alice --peer_id=bob --token=...
+godot --path example -- --endpoint=wss://im.example.com --app_id=... --user_id=bob --peer_id=alice --token=...
+```
+
+Instead of the command line, the same five values can be set on the `Example` node in the inspector.
+
 ## Use
 
 ```gdscript
@@ -61,6 +79,18 @@ The SDK waits `request_timeout_ms` (15 seconds) for a new token, then goes on as
 request on an open connection that means it fails with `1101`. While reconnecting it ends the session:
 `kicked` is raised with `TokenExpired`, the client stays closed, and you have to call `connect_to_server()`
 again. If your backend can be slower than that, raise `request_timeout_ms`.
+
+**Renew the token before it expires**, on a timer, while you are connected:
+
+```gdscript
+await im.conn.reauth({"token": await fetch_token_from_my_backend()})
+```
+
+A token that expires while the device is offline is refused at the next handshake, and a WebSocket client is not
+told why. The SDK cannot tell it from a bad network: it keeps retrying with the old token and does not call
+`on_token_expired`. If the state stays `RECONNECTING` although the network works, set a new `options.token` and
+start over with `configure(options)` and `connect_to_server()`. `configure()` forgets your `on_event()` and other
+`on_…()` calls and the push token, so repeat them.
 
 ## Receiving every message once you have been away
 
@@ -229,6 +259,8 @@ One token can be passed to several calls and cancels them all. Cancelling abando
   is refused (`1100`), the token has expired with no new one (`1101`), or the endpoint is not a WebSocket
   address (`1001`).
 - `kicked` means the server ended the session, and the SDK stays closed.
+- Freeing the client, as when the game quits, ends every call still waiting with an error. Code after an `await`
+  should check `is_inside_tree()` before it touches other nodes.
 - Message ids are strings. They do not fit in a float, which is what Godot's JSON uses for numbers.
 - A frame larger than `inbound_buffer_bytes` (4 MiB) closes the connection.
 - The methods are not called `connect` and `disconnect` because every Godot object already has those, for

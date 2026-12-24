@@ -190,6 +190,23 @@ func test_reauths_on_the_existing_socket_and_retries_the_failed_requests_once() 
 	check_eq(sockets.size(), 1, "the socket must not have been replaced")
 
 
+## Found against a real server: the call answered 0, and the next handshake was refused with the old token.
+func test_a_token_given_to_conn_reauth_by_hand_is_the_one_the_next_connection_uses() -> void:
+	var connection := open_connection()
+	connection.request("conn.reauth", {"token": "refused"})
+	socket().reply(socket().requests_to("conn.reauth").back(), null, 1101)
+	step()
+	check_eq(connection.get_current_token(), "token-1", "a refused token was kept")
+
+	connection.request("conn.reauth", {"token": "token-2"})
+	socket().reply_latest("conn.reauth", null)
+	step()
+	socket().die()
+	step()
+	accept()
+	check_eq(socket().query().token, "token-2")
+
+
 func test_surfaces_1101_with_requires_reauth_when_the_host_app_has_no_fresh_token() -> void:
 	var with := options()
 	with.on_token_expired = func() -> String: return ""

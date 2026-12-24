@@ -21,3 +21,4 @@ Implements client contract **1.1**.
 - Every endpoint as a method on `ImClient.msg`, `conv`, `user`, `friend`, `group`, `media`, `push`,
   `moderation`, `desk`, `room`, `keys`, `diag` and `conn`; `ImModels` and `ImEnums`; a subscription for every
   server event; streamed replies, room and customer service events; push tokens and `logout()`; device logs.
+- `example/`, a chat between two users.

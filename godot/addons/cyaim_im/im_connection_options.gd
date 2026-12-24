@@ -31,6 +31,9 @@ var outbound_buffer_bytes := 1024 * 1024
 ## "" to give up. Called when the server closes the socket over an expired token, and when a live
 ## request is answered 1101, which is repaired on the open socket without a reconnect.
 ##
+## Not called when a token expired while there was no connection: the server then refuses the handshake, and a
+## WebSocket client is not told why. See the README.
+##
 ## It has request_timeout_ms to answer, after which the answer counts as "". Give it a function of an
 ## object that outlives the scene: a coroutine of a freed node never returns.
 var on_token_expired := Callable()

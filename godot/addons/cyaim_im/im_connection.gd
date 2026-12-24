@@ -188,7 +188,11 @@ func _run_request(call: _Call, target: String, body: Variant, options: _RequestO
 
 func _attempt_request(target: String, body: Variant, options: _RequestOptions) -> _Result:
 	var reply := await _send(target, body, options).wait()
-	return _unwrap(target, reply.data) if reply.ok else reply
+	var result := _unwrap(target, reply.data) if reply.ok else reply
+	# Whoever sent it. The next handshake needs the new token as much as this connection does.
+	if result.ok and target == "conn.reauth" and body is Dictionary:
+		_token = _text(body.get("token"), _token)
+	return result
 
 
 ## Puts one frame on the wire. The call settles with the raw reply frame.
@@ -326,8 +330,6 @@ func _run_reauth(call: _Call) -> void:
 	var result := _failure(_Code.TokenExpired, "no fresh token", "conn.reauth")
 	if not next.is_empty():
 		result = await _attempt_request("conn.reauth", {"token": next}, null)
-		if result.ok:
-			_token = next
 	_reauth_call = null
 	call.settle(result)
 

@@ -1,6 +1,6 @@
 class_name ImConnApi
 extends "im_api.gd"
-## The session. The SDK makes all three calls itself; an application rarely needs them.
+## The session. The SDK makes all three calls itself; an application needs reauth() at most.
 ##
 ## Reached as `ImClient.conn`.
 
@@ -10,7 +10,8 @@ func heartbeat(options: _Options = null) -> _Result:
 	return await _call("conn.heartbeat", {}, options)
 
 
-## `conn.reauth`. Swaps the token on the open socket. Takes ImModels.ReauthRequest. Returns nothing.
+## `conn.reauth`. Swaps the token on the open socket, for the connections after it too. Call it before the
+## current token expires: an expired one cannot open a connection. Takes ImModels.ReauthRequest. Returns nothing.
 func reauth(request: Dictionary, options: _Options = null) -> _Result:
 	return await _call("conn.reauth", request, options, _Models.ReauthRequest)
 
