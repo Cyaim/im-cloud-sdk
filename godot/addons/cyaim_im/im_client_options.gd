@@ -1,5 +1,24 @@
 class_name ImClientOptions
 extends "im_connection_options.gd"
 
-## The signed-in user. The token already names them; the SDK does not parse tokens.
+const _CursorStore := preload("im_cursor_store.gd")
+
+## The signed-in user. The token already names them, but the SDK does not parse tokens and keeps the
+## cursors of each user apart.
 var user_id := ""
+
+## Required: where positions survive a restart. There is no default, because without one every message
+## that arrives while the application is closed is lost, and where to write is your decision.
+## ImFileCursorStore.for_account() is the usual answer.
+var cursor_store: _CursorStore = null
+
+## The longest a commit may wait to be written. 0 writes each one at once. Losing a commit costs a
+## repeated delivery and nothing else; the writes that matter more never wait.
+var cursor_flush_interval_ms := 1000
+
+## Most messages fetched for one conversation after a gap. A wider gap raises
+## ImClient.conversation_needs_reload instead.
+var max_auto_repair_seq := 500
+
+## Conversations per page when catching up after a connect, 1 to 500.
+var sync_page_limit := 200

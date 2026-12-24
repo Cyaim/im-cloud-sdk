@@ -9,21 +9,29 @@ extends Node
 ## options.user_id = "alice"
 ## options.token = token_from_my_backend
 ## options.device_id = my_stable_device_id
+## options.cursor_store = ImFileCursorStore.for_account(
+##         options.endpoint, options.app_id, options.user_id)
 ##
 ## var im := ImClient.new(options)
 ## add_child(im)
-## im.message_received.connect(func(message): print(message.content))
+## im.message_received.connect(func(message):
+##     my_database.insert_or_ignore(message)
+##     im.commit(message.conversationId, message.seq))
 ##
 ## var connected := await im.connect_to_server()
 ## if connected.ok:
 ##     var sent := await im.invoke("msg.send", {"receiverId": "bob", "content": {"text": "hi"}})
 ## [/codeblock]
 ##
+## Messages arrive at least once: ignore a messageId you already have. commit() is what stops them from
+## coming again after a restart.
+##
 ## Outside the tree nothing moves unless you call poll() yourself.
 
 const _Call := preload("im_call.gd")
 const _Code := preload("im_error_code.gd")
 const _Connection := preload("im_connection.gd")
+const _CursorStore := preload("im_cursor_store.gd")
 const _Delivery := preload("im_delivery.gd")
 const _Error := preload("im_error.gd")
 const _Options := preload("im_client_options.gd")
@@ -33,8 +41,10 @@ const _Result := preload("im_result.gd")
 
 ## An ImConnection.State value.
 signal state_changed(state: int)
+## In `seq` order within a conversation, except that a stretch the server failed to return comes later.
 signal message_received(message: Dictionary)
-## The SDK declined to backfill this conversation: reload it from `msg.history`.
+## Part of this conversation will not be delivered, because too much was missed or the server refused it:
+## reload it from `msg.history`.
 signal conversation_needs_reload(conversation_id: String)
 ## The server ended the session. The SDK does not reconnect after this.
 signal kicked(reason: String)
@@ -43,8 +53,6 @@ signal error_raised(error: _Error)
 
 var _connection: _Connection = null
 var _delivery: _Delivery = null
-## Bumped by disconnect_from_server(), so a connect still loading its store knows it was called off.
-var _disconnects := 0
 
 
 func _init(options: _Options = null) -> void:
@@ -78,21 +86,22 @@ func connect_to_server() -> _Result:
 	if _connection == null:
 		return _not_configured("")
 	var connection := _connection
-	var disconnects := _disconnects
-	await _delivery.prepare()
-	if disconnects != _disconnects:
+	var delivery := _delivery
+	var prepared := await delivery.prepare().wait()
+	if prepared.cancelled:
 		return _Result.failure(_Error.new(
 				_Code.Unauthorized, "disconnected before the connection opened"))
-	_delivery.reopen()
+	if not prepared.ok:
+		return prepared
+	delivery.reopen()
 	return await connection.open().wait()
 
 
-## Closes the socket. Idempotent.
+## Closes the socket and saves the cursors. Idempotent. When your cursor store is a coroutine, await
+## flush_cursors() first if the write must be finished, as before another client uses the store.
 func disconnect_from_server() -> void:
-	_disconnects += 1
 	if _connection == null:
 		return
-	_delivery.flush()
 	_delivery.dispose()
 	_connection.close()
 
@@ -110,6 +119,58 @@ func start(target: String, body: Variant = {}, options: _RequestOptions = null) 
 		call.settle(_not_configured(target))
 		return call
 	return _connection.request(target, body, options)
+
+
+## You have stored every message of this conversation up to `seq`. Call it after your own write, not merely
+## because the message arrived: after a restart the server sends again whatever was not committed.
+##
+## A commit above a stretch that is still missing takes effect once that stretch has arrived. A lower
+## `seq` than before is ignored, so committing your database's positions at startup is always safe.
+func commit(conversation_id: String, seq: int) -> void:
+	if _delivery == null:
+		push_error("[im] commit() before configure()")
+		return
+	_delivery.get_cursors().commit(conversation_id, seq)
+
+
+## Coroutine. Writes pending commits now. It also happens by itself within
+## ImClientOptions.cursor_flush_interval_ms, before every connect, and when the application goes to the
+## background.
+func flush_cursors() -> void:
+	if _delivery != null:
+		await _delivery.get_cursors().flush()
+
+
+## The highest seq handed to this application since it started.
+func get_delivered_seq(conversation_id: String) -> int:
+	return 0 if _delivery == null else _delivery.get_cursors().delivered_seq(conversation_id)
+
+
+## The position a restart resumes from.
+func get_committed_seq(conversation_id: String) -> int:
+	return 0 if _delivery == null else _delivery.get_cursors().committed_seq(conversation_id)
+
+
+## What the cursor store holds after the next write. A copy.
+func get_cursor_snapshot() -> Dictionary:
+	return _CursorStore.empty_snapshot() if _delivery == null else _delivery.get_cursors().snapshot()
+
+
+## How many conversations the cursor store knew at startup. 0 is a new install, unless one of the two
+## methods below returns true.
+func get_restored_conversation_count() -> int:
+	return 0 if _delivery == null else _delivery.get_cursors().get_restored_count()
+
+
+## The cursor store could not be read. Until the application restarts, live messages arrive but nothing
+## missed is fetched and commits are ignored.
+func has_cursor_store_failed() -> bool:
+	return _delivery != null and _delivery.get_cursors().has_load_failed()
+
+
+## The cursor store held the positions of another account. They were not used.
+func is_cursor_scope_rejected() -> bool:
+	return _delivery != null and _delivery.get_cursors().is_foreign_scope_rejected()
 
 
 ## Subscribes to a server event, e.g. ImPushTarget.Read: `listener(payload)`, where payload is null when
@@ -137,7 +198,7 @@ func _notification(what: int) -> void:
 		NOTIFICATION_APPLICATION_PAUSED, NOTIFICATION_APPLICATION_FOCUS_OUT, NOTIFICATION_WM_CLOSE_REQUEST:
 			# The likeliest moments to be killed without warning.
 			if _delivery != null:
-				_delivery.flush()
+				_delivery.suspend()
 		NOTIFICATION_PREDELETE:
 			_release()
 
