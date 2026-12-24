@@ -3,10 +3,6 @@
 Pure GDScript, no dependencies, Godot 4.3 or later. Everything runs on the main thread, so it works in
 Web exports without thread support, and on Android and iOS.
 
-> **Status: no typed methods yet.** Connection, reconnect, token refresh, the request pipeline, server
-> events, cursors and gap repair work. Call endpoints with `invoke()`; `im.msg.send(...)` and the like do
-> not exist yet.
-
 ## Install
 
 Copy `addons/cyaim_im` into your project's `addons` folder. The classes register themselves; enabling the
@@ -41,12 +37,7 @@ func _ready() -> void:
 		print(connected.error)
 		return
 
-	var sent := await im.invoke("msg.send", {
-		"receiverId": "bob",
-		"contentType": 1,
-		"content": {"text": "hi"},
-		"clientMsgId": my_unique_id(),
-	})
+	var sent := await im.msg.send({"receiverId": "bob", "content": {"text": "hi"}})
 	if not sent.ok:
 		print(sent.error.code, sent.error.trace_id)
 
@@ -77,7 +68,7 @@ or a restart. Your part:
   saw, and beyond 500 messages asks you to reload the conversation instead. Losing the network does not
   deliver anything again.
 - **Ignore a `messageId` you already have.** Messages arrive at least once. A message you sent with
-  `invoke("msg.send")` may also arrive in `message_received`.
+  `invoke("msg.send")` instead of `im.msg.send()` may also arrive in `message_received`.
 - **On `conversation_needs_reload`, load that conversation again with `msg.history`.** More than
   `max_auto_repair_seq` messages were missed, or the server refused to return them, and they will not be
   delivered one by one.
@@ -113,6 +104,33 @@ func save(snapshot: Dictionary) -> bool:
   `disconnect_from_server()` on the first.
 - In a Web export `user://` is copied to IndexedDB after the frame that wrote to it, so a tab closed at that
   moment loses the last write. In private browsing it may not be kept at all.
+
+## Calling the server
+
+Every endpoint is a coroutine on one of the namespaces of `ImClient`: `msg.streamBegin` is
+`im.msg.stream_begin()`. The one exception is `conv.get`, which is `im.conv.get_conversation()`, because every
+Godot object already has a `get()`.
+
+```gdscript
+var page := await im.conv.list({"limit": 50})
+await im.group.set_role({"groupId": "team", "userId": "bob", "role": ImEnums.GroupRole.Admin})
+var stop := im.on_typing(func(event): show_typing(event.userId, event.typing))
+```
+
+Requests and replies are Dictionaries with the server's own field names; `ImModels` lists the fields of each.
+The server silently ignores a field it does not know, so debug builds print a warning for a misspelt one.
+
+| For | Use |
+|---|---|
+| server events | `im.on_read()`, `on_typing()`, `on_group()` and the other `on_…` methods |
+| chat rooms | `im.room`, `im.on_room_event()`, `ImRoomEvents` |
+| streamed replies | `im.on_stream_event()` with `ImStreamAssembler`; `ImStreamWriter` to send one |
+| customer service | `im.desk`, `im.on_desk_event()`, `ImDeskEvents` |
+| offline push | `im.push.set_token(provider, token)` whenever the vendor hands you one; `im.logout()` to stop it |
+| an endpoint newer than this SDK | `im.invoke(target, body)` |
+
+The operator of the application can ask a device for the SDK's log, `im.log`, which the SDK then uploads. It is
+kept in memory; set `ImClientOptions.log_store` to keep it across restarts.
 
 ## Results and errors
 

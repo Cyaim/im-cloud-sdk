@@ -158,13 +158,12 @@ func live(conversation_id: String, seqs: Array) -> void:
 	step()
 
 
-## Sends a message the server stores as `seq`, and does with the reply what the typed send will do.
+## Sends a message the server stores as `seq`.
 func send(conversation_id: String, seq: int) -> void:
-	var call := client.start("msg.send", {"conversationId": conversation_id, "content": {"text": "hi"}})
+	client.msg.send({"conversationId": conversation_id, "content": {"text": "hi"}})
 	socket().reply_latest("msg.send",
 			{"messageId": "9", "seq": seq, "conversationId": conversation_id, "createTime": 1})
 	step()
-	client._delivery.remember_own_send(call.result.data)
 
 
 # --------------------------------------------------------------------- results

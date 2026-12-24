@@ -52,6 +52,8 @@ func _run() -> void:
 	print("total: %d failed: %d" % [total, failed])
 	if total == 0:
 		printerr("no tests were found")
+	# The engine logs while it shuts down, when this script can no longer run.
+	OS.call("remove_logger", _error_log)
 	quit(1 if failed > 0 or total == 0 else 0)
 
 
