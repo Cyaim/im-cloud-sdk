@@ -1037,7 +1037,10 @@ What the server puts in those rows, so that a refusal keeps its code. A command 
 platform cannot take it right now — it cannot mint ids, its database connection pool is full, or the
 gateway is shutting down and has already claimed the socket for closing — is answered `status 0` with
 `body.code` `1005`, the same shape as `1003`. The command refused by a shutdown was not executed; the
-socket closes with `im-kick:ServerShutdown` shortly after, so retry it on the next connection. (A
+socket closes with `im-kick:ServerShutdown` shortly after, so retry it on the next connection. A command
+refused for ids or for the connection pool may have done part of its work before the refusal — the
+refusal is raised where the write was attempted — so resend it with the same `clientMsgId` where the
+command takes one, and read the state back before resending one that does not. (A
 command that arrives once the close itself has begun gets no reply and fails `1004`, as the last row
 says.) `status 1` is left for an exception nobody expected, or a body that does not bind (§2), and the
 only `body.code` it carries is `1000`. The Unity implementation prefers a non-zero `body.code` at
