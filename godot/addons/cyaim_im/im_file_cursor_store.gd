@@ -2,9 +2,9 @@ class_name ImFileCursorStore
 extends "im_cursor_store.gd"
 ## One JSON file, normally under user://.
 ##
-## A process killed at any moment leaves a complete file. The snapshot is written beside the real one and
-## then renamed over it. Windows cannot replace a file in one step, so Godot deletes the old one first;
-## load() picks up the finished copy if the process died in between.
+## A process killed at any moment loses at most the save it was in. The snapshot is written beside the real
+## file and then renamed over it. Windows cannot replace a file in one step, so Godot deletes the old one
+## first; load() picks up the finished copy if the process died in between.
 ##
 ## In a Web export user:// is copied to IndexedDB in the background after each frame that wrote to it. A
 ## tab closed before that copy ends loses the last write, which costs a repeated delivery for a
@@ -28,11 +28,17 @@ static func for_account(endpoint: String, app_id: String, user_id: String,
 	return new(directory.path_join("cursors-%s.json" % _Scope.file_name(key)))
 
 
+## Where the file is, for deleting it: with your messages, or because it is damaged.
+func get_file_path() -> String:
+	return _path
+
+
 func load() -> Variant:
 	if not OS.is_userfs_persistent():
 		push_warning("[im] user:// is not persistent here (private browsing?): cursors will be lost")
-	if _finish_interrupted_save() != OK:
-		return _read(_temporary_path())
+	var error := _finish_interrupted_save()
+	if error != OK:
+		return error
 	if FileAccess.file_exists(_path):
 		return _read(_path)
 	return empty_snapshot()
@@ -53,17 +59,27 @@ func _save(bytes: PackedByteArray) -> Error:
 		return error
 	error = _write(_temporary_path(), bytes)
 	if error != OK:
-		# Half written, and load() must never have to choose it.
 		DirAccess.remove_absolute(_temporary_path())
 		return error
 	return DirAccess.rename_absolute(_temporary_path(), _path)
 
 
-## With the real file gone, the temporary one is the only copy. Never write over it.
+## Leaves no temporary file behind: puts it in place when it is the only copy, deletes it otherwise.
 func _finish_interrupted_save() -> Error:
-	if FileAccess.file_exists(_path) or not FileAccess.file_exists(_temporary_path()):
+	var temporary := _temporary_path()
+	if not FileAccess.file_exists(temporary):
 		return OK
-	return DirAccess.rename_absolute(_temporary_path(), _path)
+	if not FileAccess.file_exists(_path):
+		var snapshot: Variant = _read(temporary)
+		if snapshot is Dictionary:
+			return DirAccess.rename_absolute(temporary, _path)
+		if snapshot != ERR_FILE_CORRUPT:
+			# Unreadable just now, so nobody knows what it holds.
+			return snapshot
+		# The real file is only ever deleted once this one is complete. So there never was a real one: the
+		# very first save was cut short, and nothing has been stored yet.
+	DirAccess.remove_absolute(temporary)
+	return OK
 
 
 func _temporary_path() -> String:

@@ -105,6 +105,119 @@ func test_adopts_nothing_when_the_store_cannot_be_read() -> void:
 		client.disconnect_from_server()
 
 
+## The store the README tells people to write, taken from the README so that the two cannot differ.
+func _readme_store(database: Object) -> RefCounted:
+	var readme := read_sdk_file("godot/README.md").replace("\r\n", "\n")
+	var start := readme.find("class_name MyCursorStore\n")
+	check(start >= 0, "the README has no example store")
+	var source := readme.substr(start, readme.find("```", start) - start)
+	source = source.trim_prefix("class_name MyCursorStore\n").replace(
+			"extends ImCursorStore\n", 'extends "res://addons/cyaim_im/im_cursor_store.gd"\nvar my_database\n')
+	var script := GDScript.new()
+	script.source_code = source
+	check_eq(script.reload(), OK, "the README example does not compile")
+	var made: RefCounted = script.new()
+	made.my_database = database
+	return made
+
+
+class Database:
+	var row: Variant = {"found": false, "text": ""}
+
+	func read(_key: String) -> Variant:
+		return row
+
+	func write(_key: String, text: String) -> bool:
+		row = {"found": true, "text": text}
+		return true
+
+
+class BrokenDatabase extends Database:
+	func read(_key: String) -> Variant:
+		var connection: Variant = null
+		return connection.query()
+
+
+class BrokenTypedDatabase extends Database:
+	func read(_key: String) -> Dictionary:
+		var connection: Variant = null
+		return connection.query()
+
+
+func test_the_example_store_of_the_readme_works() -> void:
+	var database := Database.new()
+	for committed in [812, 813]:
+		var made := options()
+		made.cursor_store = _readme_store(database)
+		start_and_sync(made, {"c1": 812})
+		check(not client.has_cursor_store_failed(), "failed to load")
+		check_eq(client.get_committed_seq("c1"), committed)
+		live("c1", [813])
+		client.commit("c1", 813)
+		client.disconnect_from_server()
+
+
+func test_the_example_store_of_the_readme_never_takes_a_failed_read_for_a_new_install() -> void:
+	var damaged := Database.new()
+	damaged.row = {"found": true, "text": '{"convSeqs":{"c1"'}
+	var empty := Database.new()
+	empty.row = {"found": true, "text": ""}
+	for database: Database in [BrokenDatabase.new(), BrokenTypedDatabase.new(), damaged, empty]:
+		var made := options()
+		made.cursor_store = _readme_store(database)
+		start(made)
+		check(client.has_cursor_store_failed(), "taken for a new install")
+		check_eq(errors_about("could not be read").size(), 1)
+		check_eq(requests("conn.sync").size(), 0)
+		client.disconnect_from_server()
+	# The database's own.
+	engine_log.take()
+
+
+func test_recovers_from_a_damaged_file_as_the_readme_says() -> void:
+	var path := "user://test-damaged-cursors.json"
+	FileAccess.open(path, FileAccess.WRITE).store_string('{"convSeqs":')
+	var made := options()
+	made.cursor_store = ImFileCursorStore.new(path)
+	start(made)
+	check(client.has_cursor_store_failed(), "a damaged file was accepted")
+
+	client.disconnect_from_server()
+	DirAccess.remove_absolute(made.cursor_store.get_file_path())
+	client.configure(made)
+	client.commit("c1", 40)
+	client.connect_to_server()
+	accept()
+	check(not client.has_cursor_store_failed(), "still failed")
+	check_eq(reported().convSeqs, {"c1": 40})
+	answer_run({"c1": 42})
+	check_repair(0, "c1", 41, 42)
+	DirAccess.remove_absolute(path)
+
+
+func test_one_save_at_a_time_and_in_order() -> void:
+	start_and_sync(with_store({"c1": 1}))
+	store().hold_saves = true
+	for seq in [2, 3, 4]:
+		live("c1", [seq])
+		client.commit("c1", seq)
+		client.flush_cursors()
+	var positions := func(snapshots: Array) -> Array:
+		return snapshots.map(func(s: Dictionary) -> int: return s.convSeqs.c1)
+	check_eq(positions.call(store().attempts), [2], "started before the first had returned")
+	store().save_released.emit()
+	check_eq(positions.call(store().saves), [2])
+	check_eq(positions.call(store().attempts), [2, 4], "the rest go in one save, once it had")
+	live("c1", [5])
+	client.commit("c1", 5)
+	store().save_released.emit()
+	store().save_released.emit()
+	check_eq(positions.call(store().saves), [2, 4, 5])
+	check_eq(positions.call(store().attempts), [2, 4, 5])
+	check_eq(store().most_in_flight, 1)
+	check_eq(store().in_flight, 0)
+
+
 func test_saves_nothing_after_a_failed_load() -> void:
 	var made := with_store()
 	made.cursor_store.load_answer = ERR_FILE_CORRUPT

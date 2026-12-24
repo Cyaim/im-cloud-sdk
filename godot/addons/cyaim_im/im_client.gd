@@ -291,8 +291,9 @@ func get_restored_conversation_count() -> int:
 	return 0 if _delivery == null else _delivery.get_cursors().get_restored_count()
 
 
-## The cursor store could not be read. Until the application restarts, live messages arrive but nothing
-## missed is fetched and commits are ignored.
+## The cursor store could not be read. Live messages arrive, but nothing missed is fetched and commits are
+## ignored, until a client loads the store successfully. If the store is damaged a restart does not help;
+## the README says how to recover.
 func has_cursor_store_failed() -> bool:
 	return _delivery != null and _delivery.get_cursors().has_load_failed()
 

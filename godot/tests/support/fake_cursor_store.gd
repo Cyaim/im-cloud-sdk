@@ -16,6 +16,9 @@ var attempts: Array[Dictionary] = []
 ## Snapshots that were stored.
 var saves: Array[Dictionary] = []
 var hold_saves := false
+## Calls to save() that have not returned, and the most there ever were at once.
+var in_flight := 0
+var most_in_flight := 0
 ## How many of the next saves fail.
 var failures := 0
 ## When set, only a snapshot that has this conversation can fail.
@@ -36,8 +39,11 @@ func load() -> Variant:
 func save(snapshot: Dictionary) -> bool:
 	var copy := snapshot.duplicate(true)
 	attempts.append(copy)
+	in_flight += 1
+	most_in_flight = maxi(in_flight, most_in_flight)
 	if hold_saves:
 		await save_released
+	in_flight -= 1
 	if failures > 0 and (fail_only_with.is_empty() or copy.convSeqs.has(fail_only_with)):
 		failures -= 1
 		return false

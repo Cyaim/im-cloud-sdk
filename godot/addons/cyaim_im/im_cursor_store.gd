@@ -7,18 +7,25 @@ extends RefCounted
 ## show an empty conversation that never refills. A store serves one ImClient at a time, because
 ## load() and save() move the whole snapshot and two live clients would overwrite each other.
 ##
-## Both methods may be coroutines. The SDK never runs two calls at once.
+## Both methods may be coroutines, as long as they return on the main thread. The SDK never runs two calls
+## at once.
 
 
-## A store that holds nothing yet returns this. An empty Dictionary does not mean the same: it is what
-## a `-> Dictionary` function returns when a script error stops it, and counts as a failed load.
+## What load() returns when it is certain that nothing was ever stored, and only then. An empty Dictionary
+## does not mean the same: it counts as a failed load.
 static func empty_snapshot() -> Dictionary:
 	return {"convSeqs": {}, "conversationCursor": 0}
 
 
-## Called once, before the first connect. Return the last snapshot saved, or empty_snapshot(). If it
-## exists but cannot be read, return an Error code instead: taking that for a new install would skip
-## every message the user is owed (CONTRACT §5.8).
+## Called once, before the first connect. Return one of three things:
+## - the last snapshot saved;
+## - empty_snapshot(), when your storage answered that there is none;
+## - {} or an Error code for everything else: it could not be read, or it is damaged.
+##
+## Never take "I read nothing" for "there is nothing". A function stopped by a script error does not stop
+## its caller; it returns null, or the empty value of its declared type: "", 0, false, {}. Reporting that as
+## empty_snapshot() skips every message the user is owed, without any error (CONTRACT §5.8). So let your
+## storage say "not found" with a value that none of those can be mistaken for.
 func load() -> Variant:
 	return ERR_UNAVAILABLE
 

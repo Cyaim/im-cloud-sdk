@@ -42,6 +42,7 @@ func test_a_damaged_file_is_not_a_new_install() -> void:
 	for text in ["", '{"convSeqs":{"c1"', "[]", "null"]:
 		_put(PATH, text)
 		check_eq(store.load(), ERR_FILE_CORRUPT, text)
+		check_eq(ImFileCursorStore.new(PATH).load(), ERR_FILE_CORRUPT, "second start: " + text)
 
 
 func test_killed_while_writing_keeps_the_previous_snapshot() -> void:
@@ -50,6 +51,27 @@ func test_killed_while_writing_keeps_the_previous_snapshot() -> void:
 	check_eq(store.load(), OLD)
 	check(store.save(NEW), "the leftover got in the way")
 	check_eq(store.load(), NEW)
+
+
+func test_killed_during_the_very_first_save_is_still_a_new_install() -> void:
+	for text in ["", '{"convSeqs":{"c1"', '{"convSeqs":{"c1":1},"conversationCursor":1']:
+		_put(PATH + ".tmp", text)
+		check_eq(store.load(), ImCursorStore.empty_snapshot(), "first start: " + text)
+		check(not FileAccess.file_exists(PATH + ".tmp"), "the leftover is still there: " + text)
+		check_eq(ImFileCursorStore.new(PATH).load(), ImCursorStore.empty_snapshot(), "second start: " + text)
+		check(store.save(NEW), "save failed: " + text)
+		check_eq(ImFileCursorStore.new(PATH).load(), NEW, "third start: " + text)
+		DirAccess.remove_absolute(PATH)
+
+
+func test_a_leftover_never_outlives_the_real_file() -> void:
+	# Deleting the file is how cursors are cleared. An older copy must not come back in its place.
+	for leftover in ['{"convSeqs":{"c1"', JSON.stringify(OLD)]:
+		store.save(NEW)
+		_put(PATH + ".tmp", leftover)
+		check_eq(store.load(), NEW, leftover)
+		DirAccess.remove_absolute(store.get_file_path())
+		check_eq(store.load(), ImCursorStore.empty_snapshot(), "came back: " + leftover)
 
 
 func test_killed_between_deleting_and_renaming_keeps_the_new_snapshot() -> void:

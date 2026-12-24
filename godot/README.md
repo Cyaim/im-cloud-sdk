@@ -55,8 +55,12 @@ until the client is back in the tree, and no heartbeats are sent meanwhile. Keep
 client in an autoload, or call `im.poll(delta)` yourself.
 
 For the same reason `on_token_expired` should belong to something that outlives the scene. A coroutine of a
-freed node never returns; the SDK gives up on it after `request_timeout_ms` and goes on as if there were no
-new token.
+freed node never returns.
+
+The SDK waits `request_timeout_ms` (15 seconds) for a new token, then goes on as if there were none. For a
+request on an open connection that means it fails with `1101`. While reconnecting it ends the session:
+`kicked` is raised with `TokenExpired`, the client stays closed, and you have to call `connect_to_server()`
+again. If your backend can be slower than that, raise `request_timeout_ms`.
 
 ## Receiving every message once you have been away
 
@@ -89,21 +93,47 @@ class_name MyCursorStore
 extends ImCursorStore
 
 func load() -> Variant:
-	var text: Variant = await my_database.read("cursors")
-	return JSON.parse_string(text) if text else empty_snapshot()
+	# read() answers {"found": bool, "text": String}
+	var row: Variant = await my_database.read("cursors")
+	if not (row is Dictionary and row.get("found") is bool):
+		return {} # it did not answer: a failed load
+	if not row.found:
+		return empty_snapshot() # it answered that there is no such row
+	return JSON.parse_string(row.text) # null when damaged: a failed load
 
 func save(snapshot: Dictionary) -> bool:
 	return await my_database.write("cursors", JSON.stringify(snapshot))
 ```
 
-- Return `empty_snapshot()` only when nothing was ever stored. Anything that is not a snapshot counts as a
-  failed load: it is reported through `error_raised`, and until the next start the SDK delivers live messages
-  but fetches nothing that was missed and saves no position. Starting from nothing instead would skip
-  messages for good.
+- **Return `empty_snapshot()` only when your storage said that nothing is stored**, and `{}` when it could not
+  be read. A GDScript function stopped by a script error returns null, or `""`, `0`, `false` or `{}` if it
+  declares a type, and its caller carries on. A store that takes such a value for "nothing stored" skips
+  every message the user is owed, with no error anywhere.
+- After a failed load, which `error_raised` reports, the SDK delivers live messages but fetches nothing that
+  was missed and saves no position. See the next section.
+- Both functions may be coroutines, but must return on the main thread.
 - A store belongs to one client at a time. Before another client uses it, await `flush_cursors()`, then call
   `disconnect_from_server()` on the first.
 - In a Web export `user://` is copied to IndexedDB after the frame that wrote to it, so a tab closed at that
   moment loses the last write. In private browsing it may not be kept at all.
+
+### When the cursor store is damaged
+
+A load that failed because the storage was busy may succeed at the next start. A damaged file fails at every
+start until you remove it, and the SDK never does that by itself. If `has_cursor_store_failed()` stays true
+after a restart, throw the cursors away and set them again from the messages you have:
+
+```gdscript
+im.disconnect_from_server()
+DirAccess.remove_absolute(options.cursor_store.get_file_path()) # of an ImFileCursorStore
+im.configure(options) # reads the store again; repeat your on_event() calls
+for conversation_id in my_database.conversation_ids():
+	im.commit(conversation_id, my_database.highest_seq_without_a_gap(conversation_id))
+await im.connect_to_server()
+```
+
+The commits must come before the connect. A conversation without one starts at its newest message, and what
+you missed in it has to be loaded with `msg.history`.
 
 ## Calling the server
 
