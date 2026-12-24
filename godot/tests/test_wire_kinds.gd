@@ -3,7 +3,10 @@ extends "support/api_test_case.gd"
 ## the wire is not repeated here: it is wire-samples/typescript.json, recorded from the TypeScript SDK and
 ## judged by the server's own binder.
 ##
-## The TypeScript file has one test per row; here they are the rows of one test, named in its failures.
+## The TypeScript file has one test per row; here they are the rows of one test, named in its failures. It
+## also records that file, which only TypeScript does.
+
+const WireJudge := preload("support/wire_judge.gd")
 
 const C := "c_wire"
 
@@ -231,12 +234,21 @@ const ROWS := [
 	["StreamWriter.abort", "writer.abort", []],
 ]
 
+## Fields that carry a message id, and the endpoints that must be seen sending one.
+const ID_KEYS := ["messageId", "messageIds", "quoteMessageId", "threadRootId"]
+const ID_TARGETS := ["msg.send", "msg.recall", "msg.delete", "msg.edit", "msg.forward", "msg.react", "msg.receipt",
+		"msg.pin", "msg.unpin", "msg.favourite", "msg.unfavourite", "msg.burn", "msg.receiptDetail", "push.clicked",
+		"moderation.report", "msg.schedule", "msg.translate"]
+
 ## Filled in by the SDK, so only their type can be compared.
 const GENERATED: Array[String] = ["clientMsgId", "sendTime"]
 
 
 func test_every_call_sends_what_the_typescript_sdk_sends() -> void:
 	open()
+	var judge := WireJudge.new(inventory())
+	var types := request_types(inventory().endpoints.map(func(each: Dictionary) -> String: return each.target))
+	var carried := {}
 	var writer := ImStreamWriter.new(client.msg, {"streamId": "st_1"})
 	var samples: Array = ImJson.decode(read_sdk_file("wire-samples/typescript.json")).samples
 	var missing := samples.map(func(sample: Dictionary) -> String: return sample.via)
@@ -260,6 +272,9 @@ func test_every_call_sends_what_the_typescript_sdk_sends() -> void:
 		check_eq(socket().sent.size(), before + 1, "frames sent by " + row[0])
 		var frame: Dictionary = ImJson._whole_numbers_to_int(socket().sent.back())
 		check_eq(frame.target, sample.target, row[0])
+		if types.get(sample.target) != null:
+			check_eq(judge.judge(types[sample.target], frame.body, row[0]), PackedStringArray(), row[0])
+		_check_ids(frame.body, socket().raw_sent[-1], row[0], sample.target, carried)
 		if row[0] in ["msg.send by receiverId, defaults filled in", "im.sendText",
 				"room.send, defaults filled in"]:
 			_pin_generated(frame.body.get("message", frame.body))
@@ -269,6 +284,9 @@ func test_every_call_sends_what_the_typescript_sdk_sends() -> void:
 		answer(sample.target)
 
 	check_eq(missing, [], "samples without a row")
+	for target: String in ID_TARGETS:
+		check(carried.has(target), target + " was never seen sending a message id")
+	_check_every_field_was_sent(judge)
 	check_eq(engine_log.take_warnings(), PackedStringArray(), "a request field that ImModels does not list")
 
 
@@ -292,6 +310,78 @@ func test_message_ids_are_quoted_with_every_digit() -> void:
 	begin(client.msg.send, [{"receiverId": "bob", "content": {}, "quoteMessageId": BIG, "threadRootId": BIG}])
 	check(raw("msg.send").contains('"quoteMessageId":"%s"' % BIG), raw("msg.send"))
 	check(raw("msg.send").contains('"threadRootId":"%s"' % BIG), raw("msg.send"))
+
+
+func test_send_fills_in_a_string_an_enum_and_a_time() -> void:
+	open()
+	begin(client.msg.send, [{"receiverId": "bob", "content": {"text": "hi"}}])
+	var sent: Dictionary = body("msg.send")
+	check(sent.clientMsgId is String and not sent.clientMsgId.is_empty(), "clientMsgId")
+	check_eq(sent.contentType, ImEnums.MessageContentType.Text)
+	check(sent.sendTime is int and sent.sendTime > T, "sendTime")
+
+
+func test_the_frames_the_client_sends_by_itself_bind_too() -> void:
+	create(with_store({"c1": 1}, 1))
+	begin(client.push.set_token, ["fcm", "t-1"])
+	client.connect_to_server()
+	accept()
+	answer_run({"c1": 3})
+	answer_repair(0, 2, 3)
+	for i in 60:
+		step(1000)
+	var frames := []
+	for each in sockets:
+		frames.append_array(each.sent)
+	var targets := frames.map(func(frame: Dictionary) -> String: return frame.target)
+	for target: String in ["conn.sync", "msg.sync", "conn.heartbeat", "push.register", "diag.logRequests"]:
+		check(target in targets, "%s was not seen in %s" % [target, targets])
+	var types := request_types(targets)
+	var judge := WireJudge.new(inventory(), false)
+	for frame: Dictionary in frames:
+		if types.get(frame.target) != null:
+			check_eq(judge.judge(types[frame.target], ImJson._whole_numbers_to_int(frame.body), frame.target),
+					PackedStringArray(), frame.target)
+
+
+func test_the_judge_can_see_the_defects_it_exists_for() -> void:
+	var judge := WireJudge.new(inventory())
+	for control: Array in [
+		["a message id as a number", "RecallMessageRequest", {"conversationId": C, "messageId": 7}],
+		["message ids as numbers", "ReceiptRequest", {"conversationId": C, "messageIds": [7]}],
+		["a long in quotes", "UploadTicketRequest", {"fileName": "a", "contentType": "image/png", "size": "1024"}],
+		["an enum by name", "SetRoleRequest", {"groupId": "team", "userId": "bob", "role": "Admin"}],
+		["a bool as a number", "MuteGroupRequest", {"groupId": "team", "mute": 1}],
+		["a nested bool in quotes", "UpdateConversationSettingRequest",
+				{"conversationId": C, "setting": {"pinned": "true"}}],
+		["a misspelt key", "RecallMessageRequest", {"conversationId": C, "mesageId": BIG}],
+		["a fraction for an int", "CursorRequest", {"limit": 1.5}],
+	]:
+		check(not judge.judge(control[1], control[2], "control").is_empty(), "the judge accepted " + control[0])
+
+
+func _check_ids(sent: Variant, text: String, what: String, target: String, carried: Dictionary) -> void:
+	if not sent is Dictionary:
+		return
+	for key: String in sent:
+		if key not in ID_KEYS:
+			continue
+		carried[target] = true
+		check_eq(sent[key], [BIG, "7"] if sent[key] is Array else BIG, "%s %s" % [what, key])
+		var quoted := '"%s":["%s","7"]' % [key, BIG] if sent[key] is Array else '"%s":"%s"' % [key, BIG]
+		check(quoted in text, "%s must quote %s" % [what, key])
+
+
+## A field in no body has a kind nobody looked at.
+func _check_every_field_was_sent(judge: WireJudge) -> void:
+	for type_name: String in judge.seen:
+		var unsent := declared(type_name).filter(func(field: String) -> bool:
+			return not (judge.seen[type_name].has(field) or field in OMITTED.get(type_name, [])))
+		check_eq(unsent, [], "never sent of " + type_name)
+	for type_name: String in OMITTED:
+		for field: String in OMITTED[type_name]:
+			check(field in declared(type_name), "the server has no %s.%s" % [type_name, field])
+			check(not judge.seen[type_name].has(field), "%s.%s was sent" % [type_name, field])
 
 
 func _pin_generated(message: Dictionary) -> void:

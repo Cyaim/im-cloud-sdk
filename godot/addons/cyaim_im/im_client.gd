@@ -80,7 +80,7 @@ var user := _UserApi.new(start)
 var friend := _FriendApi.new(start)
 var group := _GroupApi.new(start)
 var media := _MediaApi.new(start)
-var push := _PushApi.new(start, _is_open)
+var push := _PushApi.new(start, _is_open, _note)
 var moderation := _ModerationApi.new(start)
 var desk := _DeskApi.new(start)
 var room := _RoomApi.new(start)
@@ -424,6 +424,10 @@ func _send_http(url: String, headers: PackedStringArray, method: HTTPClient.Meth
 
 func _is_open() -> bool:
 	return get_state() == _Connection.State.OPEN
+
+
+func _note(text: String) -> void:
+	log.debug(text)
 
 
 func _remember_own_send(reply: Dictionary) -> void:

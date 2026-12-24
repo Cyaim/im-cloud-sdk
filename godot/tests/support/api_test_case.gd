@@ -15,6 +15,9 @@ const ImStreamWriter := preload("res://addons/cyaim_im/im_stream_writer.gd")
 ## A message id that a float cannot hold.
 const BIG := "360381357961969667"
 
+## Fields the server overwrites before it reads them, so no SDK offers them.
+const OMITTED := {"RecallMessageRequest": ["asAdmin"], "PublishKeysRequest": ["deviceId", "platform"]}
+
 
 ## A typed call in progress.
 class Pending:
@@ -61,6 +64,13 @@ func answer(target: String, data: Variant = null) -> void:
 	step()
 
 
+## The server leaves out what is null, so many replies have no `data` at all.
+func answer_without_data(target: String, code := 0, message := "") -> void:
+	socket().deliver({"id": socket().requests_to(target).back().id, "target": target, "status": 0,
+			"body": {"code": code, "message": message, "serverTime": 1}})
+	step()
+
+
 func refuse(target: String, code: int, message := "", trace_id := "") -> void:
 	socket().reply(socket().requests_to(target).back(), null, code,
 			{"message": message, "traceId": trace_id})
@@ -91,7 +101,7 @@ func check_refused(pending: Pending, code: int, target: String, retryable := fal
 
 # --------------------------------------------------------------- the inventory
 
-# Not static: with a static one the engine crashed on exit in about one run in thirty (Godot 4.7.2).
+# Not static: see test_scripts.gd.
 var _inventory := {}
 
 
@@ -104,6 +114,22 @@ func inventory() -> Dictionary:
 func declared(type_name: String) -> Array:
 	return inventory().payloadTypes[type_name].properties \
 			.map(func(property: Dictionary) -> String: return property.name)
+
+
+## target -> the server's request type, or null.
+func request_types(targets: Array) -> Dictionary:
+	var types := {}
+	for endpoint: Dictionary in inventory().endpoints:
+		if endpoint.target in targets:
+			types[endpoint.target] = endpoint.requestType
+	return types
+
+
+static func without(fields: Dictionary, keys: Array) -> Dictionary:
+	var rest := fields.duplicate(true)
+	for key: String in keys:
+		rest.erase(key)
+	return rest
 
 
 ## `msg.streamBegin` -> the method `im.msg.stream_begin`.

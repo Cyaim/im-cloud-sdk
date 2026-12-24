@@ -43,8 +43,8 @@ func claim(request: Dictionary, options: _Options = null) -> _Result:
 func devices(request: Dictionary = {}, options: _Options = null) -> _Result:
 	var result := await _call("keys.devices", request, options, _Models.DeviceKeysRequest)
 	if result.ok:
-		if not result.data is Array:
-			result.data = []
+		var devices: Array = result.data if result.data is Array else []
+		result.data = devices.filter(func(device: Variant) -> bool: return device is Dictionary)
 		for device: Dictionary in result.data:
 			_repair(device, ["publishedAt", "remainingOneTimeKeys"], [])
 	return result

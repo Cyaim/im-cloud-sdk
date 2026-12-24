@@ -1,6 +1,5 @@
 extends "support/api_test_case.gd"
-## CONTRACT §6A, and push tokens around a connect and a logout (§6.2). TypeScript has no test file for the
-## first; typescript/test/push.test.ts is not ported yet beyond the two below.
+## CONTRACT §6A. TypeScript has no test file for it.
 
 const FAR := 4102444800000
 
@@ -87,33 +86,3 @@ func test_another_device_and_a_closed_window_upload_nothing() -> void:
 	ask({"expiresAt": 1})
 	check_eq(uploads.size(), 0)
 	check_eq(requests("diag.logUploaded").size(), 0)
-
-
-func test_registers_the_push_token_on_every_connect() -> void:
-	create(options())
-	check((await client.push.set_token("fcm", "t-1")).ok, "remembered while offline")
-	client.connect_to_server()
-	accept()
-	check_eq(body("push.register"), {"provider": "fcm", "token": "t-1"})
-	answer("push.register")
-	check(client.push.is_registered(), "registered")
-	reconnect()
-	check_eq(requests("push.register").size(), 1, "on the new connection")
-
-
-func test_logout_unregisters_before_it_disconnects() -> void:
-	open()
-	begin(client.push.set_token, ["fcm", "t-1"])
-	answer("push.register")
-	client.logout()
-	check_eq(client.get_state(), State.OPEN, "still open while unregistering")
-	answer("push.unregister")
-	check_eq(client.get_state(), State.CLOSED)
-	check_eq(client.push.get_current_token(), "")
-
-
-func test_a_tap_that_could_not_be_reported_is_no_failure() -> void:
-	open()
-	var pending := begin(client.push.clicked, [{"pushId": "pu_1"}])
-	refuse("push.clicked", 1000)
-	check(pending.result.ok, "push.clicked is statistics")

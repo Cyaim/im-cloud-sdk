@@ -7,9 +7,6 @@ extends "support/api_test_case.gd"
 const NAMESPACES: Array[String] = ["conn", "msg", "conv", "user", "friend", "group", "media", "push",
 		"moderation", "desk", "room", "keys", "diag"]
 
-## Fields the server overwrites before it reads them, so no SDK offers them.
-const OMITTED := {"RecallMessageRequest": ["asAdmin"], "PublishKeysRequest": ["deviceId", "platform"]}
-
 
 func test_implements_the_contract_version_of_the_inventory() -> void:
 	check_eq(ImSdk.CONTRACT_VERSION, inventory().contractVersion)
