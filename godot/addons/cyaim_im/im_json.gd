@@ -41,6 +41,18 @@ static func as_long(value: Variant, fallback := 0) -> int:
 	return fallback
 
 
+## As as_long(), but null for what is not a whole number.
+static func as_whole(value: Variant) -> Variant:
+	var number := as_long(value, -1)
+	if number == -1 and not (value is int and value == -1) and str(value) != "-1":
+		return null
+	if value is float and value != floorf(value):
+		return null
+	if value is String and not value.is_valid_int() and value.to_float() != floorf(value.to_float()):
+		return null
+	return number
+
+
 ## A message id in its wire form, a string. Ids are around 2^58, beyond what a float holds, so one that
 ## arrives as a number has lost digits before this SDK can see it; that takes a server older than
 ## this SDK, and is reported once.
