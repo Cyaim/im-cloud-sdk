@@ -113,6 +113,27 @@ func test_models_list_exactly_the_fields_the_server_declares() -> void:
 		check_eq(listed, expected, type_name)
 
 
+## The two that go by another name here, with what they leave out on purpose.
+func test_renamed_models_list_the_fields_of_the_server_type() -> void:
+	var left_out := {
+		# [JsonIgnore] in the server's code: never on the wire.
+		"ImMessage": ["mediaKeys"],
+		# A room message has its room for an address, and is not stored, so nothing can quote it.
+		"RoomMessage": ["conversationId", "receiverId", "groupId", "conversationType", "quoteMessageId",
+				"threadRootId"],
+	}
+	var shapes: Dictionary = (ImModels as GDScript).get_script_constant_map()
+	for type_name: String in SERVER_NAMES:
+		var expected := declared(SERVER_NAMES[type_name])
+		for field: String in left_out[type_name]:
+			check(field in expected, "%s is no field of the server" % field)
+			expected.erase(field)
+		var listed: Array = shapes[type_name].keys()
+		expected.sort()
+		listed.sort()
+		check_eq(listed, expected, type_name)
+
+
 func test_enums_hold_the_values_the_server_declares() -> void:
 	var enums: Dictionary = (ImEnums as GDScript).get_script_constant_map()
 	for name: String in inventory().payloadEnums:

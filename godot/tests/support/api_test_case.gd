@@ -19,6 +19,10 @@ const BIG := "360381357961969667"
 const OMITTED := {"RecallMessageRequest": ["asAdmin"], "PublishKeysRequest": ["deviceId", "platform"]}
 
 
+## ImModels name -> the server's, where they differ.
+const SERVER_NAMES := {"ImMessage": "Message", "RoomMessage": "SendMessageRequest"}
+
+
 ## A typed call in progress.
 class Pending:
 	var result: ImResult = null
