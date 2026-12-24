@@ -3,10 +3,9 @@
 Pure GDScript, no dependencies, Godot 4.3 or later. Everything runs on the main thread, so it works in
 Web exports without thread support, and on Android and iOS.
 
-> **Status: core only.** Connection, reconnect, heartbeat, token refresh, the request pipeline and server
-> events work. Cursors and gap repair do not exist yet: messages that arrive while the client is offline
-> are not fetched. Typed methods (`im.msg.send(...)`) do not exist yet either; call endpoints with
-> `invoke()`.
+> **Status: no typed methods yet.** Connection, reconnect, token refresh, the request pipeline, server
+> events, cursors and gap repair work. Call endpoints with `invoke()`; `im.msg.send(...)` and the like do
+> not exist yet.
 
 ## Install
 
@@ -28,10 +27,13 @@ func _ready() -> void:
 	options.token = await fetch_token_from_my_backend()
 	options.device_id = my_stable_device_id()
 	options.on_token_expired = fetch_token_from_my_backend
+	options.cursor_store = ImFileCursorStore.for_account(
+			options.endpoint, options.app_id, options.user_id)
 
 	im = ImClient.new(options)
 	add_child(im)
-	im.message_received.connect(func(message: Dictionary) -> void: print(message.content))
+	im.message_received.connect(_on_message)
+	im.conversation_needs_reload.connect(reload_from_history)
 	im.on_event(ImPushTarget.Read, func(payload: Variant) -> void: print(payload))
 
 	var connected := await im.connect_to_server()
@@ -47,10 +49,61 @@ func _ready() -> void:
 	})
 	if not sent.ok:
 		print(sent.error.code, sent.error.trace_id)
+
+func _on_message(message: Dictionary) -> void:
+	my_database.insert_or_ignore(message.messageId, message)
+	im.commit(message.conversationId, message.seq)
 ```
 
 The client must be in the scene tree, or have its `poll()` called every frame. It keeps running while the
 game is paused.
+
+## Receiving every message once you have been away
+
+The SDK notices when a message is missing and fetches it, both while connected and after a disconnection
+or a restart. Your part:
+
+- **Call `commit(conversation_id, seq)` after you have stored a message.** That is the position a restart
+  resumes from. Without it, every restart delivers everything again from the first message this device ever
+  saw, and beyond 500 messages asks you to reload the conversation instead. Losing the network does not
+  deliver anything again.
+- **Ignore a `messageId` you already have.** Messages arrive at least once. A message you sent with
+  `invoke("msg.send")` may also arrive in `message_received`.
+- **On `conversation_needs_reload`, load that conversation again with `msg.history`.** More than
+  `max_auto_repair_seq` messages were missed, or the server refused to return them, and they will not be
+  delivered one by one.
+- **Clear the cursors whenever you clear your messages**, cursors first. An account that keeps its messages
+  keeps its cursors.
+
+`cursor_store` is required, and `connect_to_server()` fails with `1001` without it:
+
+| | |
+|---|---|
+| `ImFileCursorStore.for_account(...)` | a JSON file under `user://`, one per server, application and user |
+| `ImFileCursorStore.new(path)` | the same at a path you choose; use one per account |
+| `ImMemoryCursorStore.new()` | nothing survives a restart, and what arrives in between is lost |
+| your own | extend `ImCursorStore`, for example to use the database your messages are in |
+
+```gdscript
+class_name MyCursorStore
+extends ImCursorStore
+
+func load() -> Variant:
+	var text: Variant = await my_database.read("cursors")
+	return JSON.parse_string(text) if text else empty_snapshot()
+
+func save(snapshot: Dictionary) -> bool:
+	return await my_database.write("cursors", JSON.stringify(snapshot))
+```
+
+- Return `empty_snapshot()` only when nothing was ever stored. Anything that is not a snapshot counts as a
+  failed load: it is reported through `error_raised`, and until the next start the SDK delivers live messages
+  but fetches nothing that was missed and saves no position. Starting from nothing instead would skip
+  messages for good.
+- A store belongs to one client at a time. Before another client uses it, await `flush_cursors()`, then call
+  `disconnect_from_server()` on the first.
+- In a Web export `user://` is copied to IndexedDB after the frame that wrote to it, so a tab closed at that
+  moment loses the last write. In private browsing it may not be kept at all.
 
 ## Results and errors
 
