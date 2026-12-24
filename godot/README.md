@@ -126,7 +126,8 @@ after a restart, throw the cursors away and set them again from the messages you
 ```gdscript
 im.disconnect_from_server()
 DirAccess.remove_absolute(options.cursor_store.get_file_path()) # of an ImFileCursorStore
-im.configure(options) # reads the store again; repeat your on_event() calls
+im.configure(options) # reads the store again, and forgets subscriptions and the push token
+# Repeat your on_event() and other on_…() calls and im.push.set_token() here.
 for conversation_id in my_database.conversation_ids():
 	im.commit(conversation_id, my_database.highest_seq_without_a_gap(conversation_id))
 await im.connect_to_server()
@@ -195,7 +196,10 @@ Branch on `error.code` (see `ImErrorCode`), never on the message.
 
 - **1004 means the outcome is unknown.** The request may have run. A `msg.send` with the same `clientMsgId`
   is safe to repeat.
-- **1005 means it was never sent.** Requests made while offline fail at once and are not queued.
+- **1005 has two sources.** A request made while offline fails at once with it, was never sent and is not
+  queued. The server also answers 1005: while it shuts down, when it did not execute the request, and when it
+  is overloaded, when it may have done part of the work. Your code cannot rely on telling them apart: repeat a
+  call that has a `clientMsgId` with the same one, and before repeating one that has none, read the state.
 - `error.is_retryable` and `error.requires_reauth` classify the code. The SDK never repeats a business call
   on its own, except once after refreshing an expired token.
 

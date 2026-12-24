@@ -11,6 +11,8 @@ var _note: Callable
 var _provider := ""
 var _token := ""
 var _registered := false
+## Goes up with every token given or cleared. Only the answer about the newest one counts.
+var _serial := 0
 
 
 func _init(start: Callable, is_connected_now: Callable, note: Callable) -> void:
@@ -29,23 +31,23 @@ func get_current_token() -> String:
 
 
 ## `push.register`. Registers the push token of this device. set_token() calls it at the right moments.
-## Takes ImModels.RegisterPushTokenRequest. Returns nothing.
+## The token is remembered even when this fails, and tried again on the next connect. Takes
+## ImModels.RegisterPushTokenRequest. Returns nothing.
 func register(request: Dictionary, options: _Options = null) -> _Result:
-	var held := [_provider, _token]
+	_hold(request.get("provider", ""), request.get("token", ""))
+	var serial := _serial
 	var result := await _call("push.register", request, options, _Models.RegisterPushTokenRequest)
-	# Replaced or forgotten while the server was answering: this answer is not about the current token.
-	if result.ok and held == [_provider, _token]:
-		_provider = request.get("provider", "")
-		_token = request.get("token", "")
-		_registered = true
+	if serial == _serial:
+		_registered = result.ok
 	return result
 
 
 ## `push.unregister`. Must come before disconnecting. ImClient.logout() does both in order. Returns
 ## nothing.
 func unregister(options: _Options = null) -> _Result:
+	var serial := _serial
 	var result := await _call("push.unregister", {}, options)
-	if result.ok:
+	if result.ok and serial == _serial:
 		_registered = false
 	return result
 
@@ -66,10 +68,7 @@ func clicked(request: Dictionary = {}, options: _Options = null) -> _Result:
 ## Coroutine. Remembers the vendor token, and registers it now when connected or else on the next
 ## connect. `provider` is "apns", "fcm", "huawei", "xiaomi", "oppo", "vivo" or "honor".
 func set_token(provider: String, token: String) -> _Result:
-	if provider != _provider or token != _token:
-		_registered = false
-	_provider = provider
-	_token = token
+	_hold(provider, token)
 	if token.is_empty() or not (_is_connected.is_valid() and _is_connected.call()):
 		return _Result.success()
 	return await register({"provider": provider, "token": token})
@@ -77,17 +76,19 @@ func set_token(provider: String, token: String) -> _Result:
 
 ## Forgets the token without telling the server.
 func clear_token() -> void:
-	_provider = ""
-	_token = ""
-	_registered = false
+	_hold("", "")
 
 
 ## Internal. False when a token is held and the server did not take it.
 func register_on_connect() -> bool:
 	if _token.is_empty():
 		return true
-	var held := [_provider, _token]
-	var result := await register({"provider": _provider, "token": _token})
-	if not result.ok and held == [_provider, _token]:
+	return (await register({"provider": _provider, "token": _token})).ok
+
+
+func _hold(provider: String, token: String) -> void:
+	_serial += 1
+	if provider != _provider or token != _token:
 		_registered = false
-	return result.ok
+	_provider = provider
+	_token = token

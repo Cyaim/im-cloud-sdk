@@ -162,6 +162,52 @@ func test_an_older_registration_does_not_bring_its_token_back() -> void:
 	check_eq(body("push.register").token, "vendor-token-2", "the next connect registers the newest token")
 
 
+## Two direct registrations under way. The last one made is the current token, whatever the order of the
+## answers; when it failed, the next connect tries it again, and the earlier one does not come back.
+func test_the_last_of_two_registrations_wins_in_every_order() -> void:
+	for case: Array in [
+		# [answers in order as [which, code], registered at the end]
+		[[[0, 0], [1, 0]], true],
+		[[[1, 0], [0, 0]], true],
+		[[[0, 0], [1, 1000]], false],
+		[[[1, 1000], [0, 0]], false],
+		[[[0, 1000], [1, 0]], true],
+		[[[1, 0], [0, 1000]], true],
+		[[[0, 1000], [1, 1000]], false],
+	]:
+		open()
+		for token: String in ["A", "B"]:
+			begin(client.push.register, [{"provider": "fcm", "token": token}])
+		var sent := socket().requests_to("push.register")
+		for reply: Array in case[0]:
+			socket().reply(sent[reply[0]], null, reply[1])
+			step()
+		check_eq([client.push.get_current_token(), client.push.is_registered()], ["B", case[1]], str(case[0]))
+		reconnect()
+		check_eq(body("push.register").token, "B", "registered on reconnect after %s" % [case[0]])
+		client.disconnect_from_server()
+
+
+func test_clearing_the_token_outlasts_a_registration_under_way() -> void:
+	open()
+	begin(client.push.register, [{"provider": "fcm", "token": "A"}])
+	client.push.clear_token()
+	answer("push.register")
+	check_eq([client.push.get_current_token(), client.push.is_registered()], ["", false])
+	reconnect()
+	check_eq(requests("push.register").size(), 0)
+
+
+func test_a_late_unregister_answer_does_not_undo_a_newer_registration() -> void:
+	open_with_token()
+	settle_connect()
+	begin(client.push.unregister)
+	begin(client.push.set_token, ["fcm", "vendor-token-2"])
+	answer("push.register")
+	answer("push.unregister")
+	check(client.push.is_registered(), "registered")
+
+
 func test_a_refused_reconnect_registration_is_not_registered_any_more() -> void:
 	open_with_token()
 	settle_connect()

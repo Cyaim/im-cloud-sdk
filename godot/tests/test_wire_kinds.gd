@@ -261,14 +261,8 @@ func test_every_call_sends_what_the_typescript_sdk_sends() -> void:
 		missing.erase(row[0])
 		var sample: Dictionary = found[0]
 
-		var owner: Object = client
-		var method: String = row[1]
-		if method.contains("."):
-			var space := method.get_slice(".", 0)
-			owner = writer if space == "writer" else client.get(space)
-			method = method.get_slice(".", 1)
 		var before := socket().sent.size()
-		begin(Callable(owner, method), row[2])
+		begin(_method_of(row[1], writer), row[2])
 		check_eq(socket().sent.size(), before + 1, "frames sent by " + row[0])
 		var frame: Dictionary = ImJson._whole_numbers_to_int(socket().sent.back())
 		check_eq(frame.target, sample.target, row[0])
@@ -319,6 +313,56 @@ func test_send_fills_in_a_string_an_enum_and_a_time() -> void:
 	check(sent.clientMsgId is String and not sent.clientMsgId.is_empty(), "clientMsgId")
 	check_eq(sent.contentType, ImEnums.MessageContentType.Text)
 	check(sent.sendTime is int and sent.sendTime > T, "sendTime")
+
+
+## The shorthand methods build their own body. TypeScript leaves an argument that was not given out.
+func test_shorthand_without_its_optional_arguments_leaves_them_out() -> void:
+	open()
+	begin(client.history, [C])
+	check_eq(body("msg.history"), {"conversationId": C, "limit": 20})
+	begin(client.recall, [C, BIG])
+	check_eq(body("msg.recall"), {"conversationId": C, "messageId": BIG})
+	begin(client.conversations)
+	check_eq(body("conv.list"), {"updatedAfter": 0, "limit": 50})
+
+
+## Every method that sends, called with as little as it accepts. No TypeScript sample has a null in it.
+func test_nothing_that_was_not_given_is_sent_as_null() -> void:
+	open()
+	for sample: Dictionary in ImJson.decode(read_sdk_file("wire-samples/typescript.json")).samples:
+		check(not _has_null(sample.body), "a null in the sample " + sample.via)
+	var writer := ImStreamWriter.new(client.msg, {"streamId": "st_1"})
+	var tried := 0
+	for row: Array in ROWS:
+		var method := _method_of(row[1], writer)
+		# In ROWS a method's first arguments are the required ones.
+		var needed := 0
+		for each: Dictionary in method.get_object().get_script().get_script_method_list():
+			if each.name == method.get_method():
+				needed = each.args.size() - each.default_args.size()
+		var before := socket().sent.size()
+		begin(method, row[2].slice(0, needed))
+		check_eq(socket().sent.size(), before + 1, "frames sent by " + row[0])
+		check(not _has_null(socket().sent.back()), "%s sent %s" % [row[0], socket().raw_sent[-1]])
+		answer(socket().sent.back().target)
+		tried += 1
+	check_eq(tried, ROWS.size())
+
+
+static func _has_null(value: Variant) -> bool:
+	if value is Dictionary:
+		return value.values().any(_has_null)
+	if value is Array:
+		return value.any(_has_null)
+	return value == null
+
+
+## `msg.send`, `writer.append`, or a method of the client itself.
+func _method_of(name: String, writer: ImStreamWriter) -> Callable:
+	if not name.contains("."):
+		return Callable(client, name)
+	var space := name.get_slice(".", 0)
+	return Callable(writer if space == "writer" else client.get(space), name.get_slice(".", 1))
 
 
 func test_the_frames_the_client_sends_by_itself_bind_too() -> void:
